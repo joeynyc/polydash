@@ -875,7 +875,34 @@ function extractParamBillions(model: string): number | null {
   return largest;
 }
 
+const MAX_MATCHED_PROFILES_PER_CATALOG = 2048;
+const NO_OVERRIDES: PricingRateOverrides = {};
+const matchedProfilesByCatalog = new WeakMap<
+  PricingRateOverrides,
+  Map<string, ModelPricingProfile>
+>();
+
+/** Matching is pure in `(model, catalog)`, so results are remembered per catalog object. */
 export function matchModelPricingProfile(
+  model: string,
+  overrides?: PricingRateOverrides | null,
+): ModelPricingProfile {
+  const catalog = overrides ?? NO_OVERRIDES;
+  let matched = matchedProfilesByCatalog.get(catalog);
+  if (!matched) {
+    matched = new Map();
+    matchedProfilesByCatalog.set(catalog, matched);
+  }
+  let profile = matched.get(model);
+  if (!profile) {
+    profile = resolveModelPricingProfile(model, overrides);
+    if (matched.size >= MAX_MATCHED_PROFILES_PER_CATALOG) matched.clear();
+    matched.set(model, profile);
+  }
+  return profile;
+}
+
+function resolveModelPricingProfile(
   model: string,
   overrides?: PricingRateOverrides | null,
 ): ModelPricingProfile {

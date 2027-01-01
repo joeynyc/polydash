@@ -9,12 +9,20 @@ export function isNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
+// Building an Intl formatter costs far more than using one, so keep one per digit count.
+const numberFormats = new Map<number, Intl.NumberFormat>();
+
 export function fmtNum(v: number | null | undefined, digits = 0): string {
   if (!isNum(v)) return DASH;
-  return v.toLocaleString('en-US', {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
+  let format = numberFormats.get(digits);
+  if (!format) {
+    format = new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+    numberFormats.set(digits, format);
+  }
+  return format.format(v);
 }
 
 export function fmtPct(v: number | null | undefined, digits = 0): string {
@@ -60,7 +68,7 @@ export function fmtGiBShort(bytes: number | null | undefined): string {
 export function fmtMiB(mib: number | null | undefined): string {
   if (!isNum(mib)) return DASH;
   if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GiB`;
-  return `${Math.round(mib).toLocaleString('en-US')} MiB`;
+  return `${fmtNum(Math.round(mib))} MiB`;
 }
 
 export function fmtStorage(bytes: number | null | undefined): string {
@@ -85,7 +93,7 @@ export function fmtCompactTokens(count: number | null | undefined): string {
   if (count >= 1e9) return `${(count / 1e9).toFixed(2)}B`;
   if (count >= 1e6) return `${(count / 1e6).toFixed(2)}M`;
   if (count >= 1e3) return `${(count / 1e3).toFixed(1)}K`;
-  return Math.round(count).toLocaleString('en-US');
+  return fmtNum(Math.round(count));
 }
 
 export function fmtContextLen(ctx: number | null | undefined): string {
