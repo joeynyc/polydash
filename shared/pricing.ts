@@ -145,7 +145,8 @@ export const MODEL_PRICING_PROFILES: readonly ModelPricingProfile[] = [
     sourceUrl: "https://openrouter.ai/deepseek/deepseek-v3.2",
     sourceNote:
       "OpenRouter DeepSeek V3.2 standard serverless rate ($0.26 / $0.026 cached / $0.38)",
-    matchers: [/deepseek(?!.*distill)/i],
+    // Each lookahead stops at the next "deepseek", so a name repeating it stays linear.
+    matchers: [/deepseek(?!.*?(?:deepseek|distill))/i],
   },
 
   // ── Qwen MoE & flagship families ──────────────────────────────────────────
@@ -269,7 +270,8 @@ export const MODEL_PRICING_PROFILES: readonly ModelPricingProfile[] = [
     matchers: [
       /nemochonk/i,
       /mistral[-_./\s]?5[-_./\s]?nano/i,
-      /nemotron[-_./\s]?.*nano/i,
+      // From the last "nemotron" before "nano", so a name repeating it stays linear.
+      /nemotron[-_./\s]?(?:(?!nemotron).)*nano/i,
     ],
   },
   {

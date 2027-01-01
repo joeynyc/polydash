@@ -5862,3 +5862,12 @@ test('isStrataServerCmdline and DgxCollector detect Python-wrapped Strata on cus
     collector.dispose();
   }
 });
+
+test('Prometheus labels: names inside odd or unterminated label text parse as before', () => {
+  const reg = parsePrometheusText(
+    'm{1le="5",a-b="q\\"x",="n",c="d"e="f",open="} 2',
+  );
+  assert.deepEqual(reg.getAll('m'), [
+    { name: 'm', labels: { le: '5', b: 'q"x', c: 'd', e: 'f' }, value: 2 },
+  ]);
+});

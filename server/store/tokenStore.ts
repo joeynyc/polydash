@@ -178,7 +178,7 @@ export interface TokenStoreOptions {
 
 const SCHEMA_VERSION = 6;
 const UNATTRIBUTED_MODEL_NAME = "unattributed (multi-model)";
-const SYNTHETIC_MULTI_MODEL_RE = /\s+\(\+\d+\)$/;
+const SYNTHETIC_MULTI_MODEL_RE = /\s\(\+\d+\)$/;
 const MAX_ROWS = 500;
 const MAX_BASELINES = 5000;
 const MAX_EVICTED_BASELINE_GUARDS = 50_000;

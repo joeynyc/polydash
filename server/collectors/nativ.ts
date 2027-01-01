@@ -37,7 +37,7 @@ export function isNativSchema(schema: Json | null): boolean {
 // adapter paths, raw request history or error text from the runtime.
 function modelId(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const id = value.trim().replace(/\/+$/, "");
+  const id = value.trim().replace(/(?<!\/)\/+$/, "");
   if (!id || /[\x00-\x1f]/.test(id)) return null;
   if (!/^(?:\/|~\/|\.\.?\/|file:)/.test(id)) return id;
   const cached = /\/models--([^/]+)\/snapshots\//.exec(id);

@@ -493,9 +493,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
  */
 function sanitizeExecutableName(raw: string | null | undefined): string {
   if (!raw || typeof raw !== "string") return "";
-  const trimmed = raw.trim().replace(/^["']+|["']+$/g, "");
+  const trimmed = raw.trim().replace(/^["']+|(?<!["'])["']+$/g, "");
   if (!trimmed) return "";
-  const firstToken = trimmed.split(/\s+/)[0]?.replace(/^["']+|["']+$/g, "") ?? "";
+  const firstToken =
+    trimmed.split(/\s+/)[0]?.replace(/^["']+|(?<!["'])["']+$/g, "") ?? "";
   if (!firstToken) return "";
   const base = firstToken.split("/").pop() || firstToken;
   return base.slice(0, 120);
@@ -1265,15 +1266,15 @@ export function parseTopCpuPct(raw: string): number | null {
     .filter((l) => l.includes("CPU usage:"));
   const line = lines[lines.length - 1];
   if (!line) return null;
-  const idleMatch = /([0-9]+(?:\.[0-9]+)?)%\s+idle/i.exec(line);
+  const idleMatch = /(?<!\d)([0-9]+(?:\.[0-9]+)?)%\s+idle/i.exec(line);
   if (idleMatch) {
     const idle = Number(idleMatch[1]);
     if (Number.isFinite(idle)) {
       return round1(Math.max(0, Math.min(100, 100 - idle)));
     }
   }
-  const userMatch = /([0-9]+(?:\.[0-9]+)?)%\s+user/i.exec(line);
-  const sysMatch = /([0-9]+(?:\.[0-9]+)?)%\s+sys/i.exec(line);
+  const userMatch = /(?<!\d)([0-9]+(?:\.[0-9]+)?)%\s+user/i.exec(line);
+  const sysMatch = /(?<!\d)([0-9]+(?:\.[0-9]+)?)%\s+sys/i.exec(line);
   if (userMatch || sysMatch) {
     const user = userMatch ? Number(userMatch[1]) : 0;
     const sys = sysMatch ? Number(sysMatch[1]) : 0;
@@ -2895,7 +2896,7 @@ export class MacCollector implements NodeCollector {
         ? (this.slowCache.subnetByIface.get(iface) ?? null)
         : null;
       const peerIps = iface ? this.slowCache.peerIpsByIface.get(iface) : undefined;
-      const speedMatch = /(\d+)\s*Gb/i.exec(bus.speed ?? "");
+      const speedMatch = /(?<!\d)(\d+)\s*Gb/i.exec(bus.speed ?? "");
       const rateGbps = speedMatch ? Number(speedMatch[1]) : 80;
       const rxBps = finiteOrNull(bus.network_stats?.bytes_in_per_sec);
       const txBps = finiteOrNull(bus.network_stats?.bytes_out_per_sec);

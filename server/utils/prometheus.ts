@@ -145,7 +145,8 @@ export class PromRegistry {
 const LINE_RE =
   /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?Inf|NaN)(?:\s+\d+)?$/;
 
-const LABEL_RE = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"/g;
+// The lookbehind tries each run of name characters once, so a long run stays linear.
+const LABEL_RE = /(?<![a-zA-Z0-9_])\d*([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"/g;
 
 export function parsePrometheusText(text: string): PromRegistry {
   const reg = new PromRegistry();
