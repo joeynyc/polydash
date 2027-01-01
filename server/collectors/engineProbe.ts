@@ -162,6 +162,7 @@ const MAX_CONCURRENT_PER_HOST = 3; // Per-host probe concurrency cap (H8)
 const MAX_CONCURRENT_GLOBAL = 8; // Global probe concurrency cap (H8)
 const NODE_DISCOVERY_DEADLINE_MS = 6_000; // Per-node overall discovery deadline (H8)
 const DIRECT_BREAKER_THRESHOLD = 3;
+const DIRECT_REFUSAL_MAX_MS = 500; // A refusal slower than this costs time, so it counts as a failure
 const DIRECT_BREAKER_COOLDOWN_MS = 60_000; // Half-open retry after 60s (M6)
 const PROBE_STATE_TTL_MS = 30 * 60 * 1000; // 30m TTL eviction (M11)
 const KAILLM_CONTAINER_GRACE_MS = 90_000; // Bounded grace window for transient slow-poll Docker omission
@@ -2815,6 +2816,17 @@ export class EngineProbe {
       !isBreakerOpen &&
       (breaker.openUntil === 0 || isHalfOpenReady);
 
+    const recordDirectFailure = () => {
+      breaker.failures += 1;
+      breaker.halfOpenInFlight = false;
+      breaker.lastTouchedAt = Date.now();
+      if (isHalfOpenReady || breaker.failures >= DIRECT_BREAKER_THRESHOLD) {
+        breaker.openUntil = Date.now() + DIRECT_BREAKER_COOLDOWN_MS;
+      }
+      this.directBreaker.set(key, breaker);
+    };
+    let refused = false;
+
     if (canDirectNonLoopback) {
       if (isHalfOpenReady) {
         breaker.halfOpenInFlight = true;
@@ -2829,6 +2841,11 @@ export class EngineProbe {
           target.port,
           urlPath,
           directTimeoutMs,
+          undefined,
+          undefined,
+          () => {
+            refused = Date.now() - now <= DIRECT_REFUSAL_MAX_MS;
+          },
         );
         if (res) {
           breaker.failures = 0;
@@ -2842,21 +2859,15 @@ export class EngineProbe {
             directHostProbed: normalizedDirectHost,
           };
         }
-        breaker.failures += 1;
-        breaker.halfOpenInFlight = false;
-        breaker.lastTouchedAt = Date.now();
-        if (isHalfOpenReady || breaker.failures >= DIRECT_BREAKER_THRESHOLD) {
-          breaker.openUntil = Date.now() + DIRECT_BREAKER_COOLDOWN_MS;
+        if (!refused) {
+          recordDirectFailure();
+        } else if (isHalfOpenReady) {
+          // Nothing is listening but asking is cheap again, so stop skipping direct requests
+          breaker.openUntil = 0;
+          breaker.halfOpenInFlight = false;
         }
-        this.directBreaker.set(key, breaker);
       } catch {
-        breaker.failures += 1;
-        breaker.halfOpenInFlight = false;
-        breaker.lastTouchedAt = Date.now();
-        if (isHalfOpenReady || breaker.failures >= DIRECT_BREAKER_THRESHOLD) {
-          breaker.openUntil = Date.now() + DIRECT_BREAKER_COOLDOWN_MS;
-        }
-        this.directBreaker.set(key, breaker);
+        recordDirectFailure();
       }
     }
 
@@ -2901,6 +2912,8 @@ export class EngineProbe {
     const res = await sshHttpGet(node, target.port, urlPath, sshTimeoutSec, {
       probeHost: preferredLoopback,
     });
+    // The engine is up and only the direct path is blocked: stop trying it every poll
+    if (refused && res) recordDirectFailure();
     return { res, via: "ssh-tunnel", directHostProbed: null };
   }
 
