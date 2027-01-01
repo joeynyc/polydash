@@ -103,7 +103,9 @@ for (const seed of [1, 2, 3, 4]) {
     const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
     const dir = tempDir(t);
     let now = T0;
+    let uptime = 0;
     t.mock.method(Date, 'now', () => now);
+    t.mock.method(performance, 'now', () => uptime);
     const nowFn = () => now;
 
     const files = { history: 'history.json', energy: 'energy.json', comparisons: 'comparisons.json' };
@@ -278,6 +280,7 @@ for (const seed of [1, 2, 3, 4]) {
     for (let round = 0; round < 60; round++) {
       for (let i = Math.floor(random() * pick([2, 12])); i >= 0; i--) act();
       const before = names.map((name) => fs.statSync(path.join(dir, files[name]), { throwIfNoEntry: false })?.mtimeMs);
+      uptime += random() * 5 * MINUTE;
       changeWhileWriting = true;
       for (const name of names) {
         chunks = 0;
@@ -492,6 +495,110 @@ test('a hung disk queues one waiting save at most and dispose still returns on t
   }
   assert.equal(await store.dispose(20), false);
   assert.equal(store.isDirty(), true);
+});
+
+test('a full write happens every 30 minutes, which also saves changes a store forgot to record', async (t) => {
+  let uptime = 0;
+  t.mock.method(performance, 'now', () => uptime);
+  const now = Date.now();
+  const dir = tempDir(t);
+  const open = () => ({
+    history: new HistoryStore(path.join(dir, 'history.json')),
+    energy: new EnergyStore(path.join(dir, 'energy.json')),
+    comparisons: new ComparisonStore(path.join(dir, 'comparisons.json')),
+  });
+  const stores = open();
+  const names = ['history', 'energy', 'comparisons'] as const;
+  const node = createDemoCluster({ nowFn: () => now }).clusterManager.getLastSnapshot().nodes[0];
+  const seed = (omittedCohortCount: number) =>
+    stores.comparisons.seedSyntheticDays([{ date: toUtcDateKey(now), cohorts: {}, omittedCohortCount }]);
+  const change = (i: number) => {
+    stores.history.pushNodePoint('spark-1', nodePoint(now - MINUTE + i));
+    stores.energy.recordCoincidentSample([{ ...node, observedAt: now, lastSeenTs: now }], [], now, 2_500);
+    seed(i);
+  };
+  const saveAll = () => Promise.all(names.map((name) => stores[name].save()));
+  change(1);
+  await saveAll();
+
+  // Simulate the bug: state changes, but the record of what changed is lost.
+  change(2);
+  const reached = (Reflect.get(stores.energy, 'dailyBuckets') as Map<string, { expectedNodesByVendor: { all: number } }>);
+  reached.get(toUtcDateKey(now))!.expectedNodesByVendor.all = 42;
+  Reflect.set(stores.history, 'changes', { removed: new Set(), nodes: new Map(), fleet: 0 });
+  Reflect.set(stores.energy, 'changes', { daily: new Set(), hourly: new Set() });
+  Reflect.set(stores.comparisons, 'changedDays', new Set());
+  await saveAll();
+  const missing = open();
+  for (const name of names) assert.notDeepEqual(stateOf(missing[name]), stateOf(stores[name]), name);
+
+  const due = (name: (typeof names)[number]) =>
+    (Reflect.get(stores[name], 'file') as { needsSave(): boolean }).needsSave();
+  uptime = 30 * MINUTE - 1;
+  for (const name of names) assert.equal(due(name), false, `${name} is idle until the limit`);
+  uptime = 30 * MINUTE;
+  for (const name of names) assert.equal(due(name), true, `${name} is due without new data`);
+  await saveAll();
+  // What an older release sees: the main file alone.
+  for (const name of names) for (const journal of journalsIn(dir, `${name}.json`)) fs.rmSync(path.join(dir, journal));
+  t.mock.method(console, 'error', () => undefined);
+  const healed = open();
+  for (const name of names) {
+    assert.equal(due(name), false, `${name} starts a new 30 minutes`);
+    const strip = (store: Store) => (store instanceof HistoryStore ? store.getNodeHistory('spark-1', '2h') : stateOf(store));
+    assert.deepEqual(strip(healed[name]), strip(stores[name]), name);
+  }
+});
+
+test('comparison days trimmed by the 90-day count stay deleted after a reload', async (t) => {
+  const file = path.join(tempDir(t), 'comparisons.json');
+  const store = new ComparisonStore({ filePath: file, nowFn: () => T0 });
+  // 90 days around a gap at T0, as after a clock correction. Filling the gap makes it 91.
+  const days = Array.from({ length: 91 }, (_, i) => toUtcDateKey(T0 + (5 - i) * DAY)).filter(
+    (date) => date !== toUtcDateKey(T0),
+  );
+  const seed = (dates: string[]) =>
+    store.seedSyntheticDays(dates.map((date) => ({ date, cohorts: {}, omittedCohortCount: 1 })));
+  seed(days);
+  await store.save();
+  const interval = createDemoCluster({ nowFn: () => T0 }).clusterManager.getLastSnapshot().nodes;
+  for (let i = 0; i < 3; i++) {
+    const ts = T0 + i * 2_500;
+    store.observeClusterSnapshot(
+      interval.map((n) => ({ ...n, observedAt: ts, lastSeenTs: ts, sampleSeq: i + 1 })),
+      [],
+      ts,
+    );
+  }
+  const kept = () => (Reflect.get(store, 'dailyBuckets') as Map<string, unknown>).size;
+  assert.equal(kept(), 90);
+  await store.save();
+  // Retention on load would hide a resurrected day, so look at the journal itself.
+  const dir = path.dirname(file);
+  const lines = fs.readFileSync(path.join(dir, journalsIn(dir, 'comparisons.json')[0]), 'utf8').trim().split('\n');
+  const { days: saved } = JSON.parse(lines.at(-1)!) as { days: Record<string, unknown> };
+  assert.equal(saved[days.at(-1)!], null);
+  assert.ok(saved[toUtcDateKey(T0)]);
+});
+
+test('a stop that runs out of time loses nothing and says so', async (t) => {
+  const { dir, file, store, push, reloadedPoints } = await historyWithJournal(t, 2);
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  push();
+  const rename = t.mock.method(fsp, 'rename', () => new Promise(() => undefined));
+  assert.equal(await store.dispose(50), true);
+  rename.mock.restore();
+  assert.equal(reloadedPoints(), 4);
+  assert.match(String(warn.mock.calls[0].arguments[0]), /older release/);
+
+  const restarted = new HistoryStore(file);
+  const pending = Reflect.get(restarted, 'file') as { needsSave(): boolean };
+  assert.equal(pending.needsSave(), true, 'the first periodic save folds a leftover journal without new data');
+  await restarted.save();
+  assert.equal(pending.needsSave(), false);
+  await restarted.dispose();
+  assert.deepEqual(fs.readdirSync(dir), ['history.json']);
+  assert.equal(reloadedPoints(), 4);
 });
 
 test('a snapshot replaced or removed by someone else is never appended to, and leftovers are cleaned up', async (t) => {

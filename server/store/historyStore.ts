@@ -121,7 +121,7 @@ function seriesDelta<T>(points: T[], added: number, maxPersisted: number): Serie
 }
 
 function applySeriesDelta<T>(points: T[], delta: SeriesDelta<T>): T[] {
-  return points.slice(points.length - delta.keep).concat(delta.add);
+  return points.slice(Math.max(0, points.length - delta.keep)).concat(delta.add);
 }
 
 export interface HistoryStoreOptions {
@@ -157,7 +157,7 @@ export class HistoryStore {
     if (!this.readOnly) {
       this.load();
       this.persistTimer = setInterval(() => {
-        if (this.isDirty()) {
+        if (this.file.needsSave()) {
           void this.save();
         }
       }, 30_000);

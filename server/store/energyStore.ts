@@ -943,7 +943,7 @@ export class EnergyStore {
     if (!this.readOnly) {
       this.load();
       this.persistTimer = setInterval(() => {
-        if (this.isDirty()) {
+        if (this.file.needsSave()) {
           void this.save();
         }
       }, 30_000);

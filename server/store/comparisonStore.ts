@@ -536,7 +536,7 @@ export class ComparisonStore {
     if (!this.readOnly) {
       this.loadFromDisk();
       this.persistTimer = setInterval(() => {
-        if (this.isDirty()) void this.save();
+        if (this.file.needsSave()) void this.save();
       }, 30_000);
       this.persistTimer.unref();
     }
@@ -596,6 +596,12 @@ export class ComparisonStore {
     }
   }
 
+  private deleteDay(dateKey: string): void {
+    this.dailyBuckets.delete(dateKey);
+    this.omittedKeysByDay.delete(dateKey);
+    this.changedDays.add(dateKey);
+  }
+
   private pruneRetention(refNowMs = this.nowFn(), markOnPrune = false): void {
     let pruned = false;
     const todayStartMs = parseUtcDateStartMs(toUtcDateKey(refNowMs));
@@ -605,9 +611,7 @@ export class ComparisonStore {
       );
       for (const dateKey of Array.from(this.dailyBuckets.keys())) {
         if (dateKey < cutoffDate) {
-          this.dailyBuckets.delete(dateKey);
-          this.changedDays.add(dateKey);
-          this.omittedKeysByDay.delete(dateKey);
+          this.deleteDay(dateKey);
           pruned = true;
         }
       }
@@ -622,9 +626,7 @@ export class ComparisonStore {
       const keys = Array.from(this.dailyBuckets.keys()).sort();
       const excess = keys.length - COMPARISON_DAILY_RETENTION_DAYS;
       for (let i = 0; i < excess; i++) {
-        this.dailyBuckets.delete(keys[i]);
-        this.changedDays.add(keys[i]);
-        this.omittedKeysByDay.delete(keys[i]);
+        this.deleteDay(keys[i]);
         pruned = true;
       }
     }

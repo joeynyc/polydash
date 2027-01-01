@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 const MIN_JOURNAL_LIMIT_BYTES = 64 * 1024;
+const MAX_JOURNAL_AGE_MS = 30 * 60 * 1000;
 const SNAPSHOT_CHUNK_CHARS = 256 * 1024;
 const JOURNAL_ID = /^[0-9a-f]{16}$/;
 const STALE_SUFFIX = /^(?:journal\.[0-9a-f]{16}|tmp\.\d+\.[0-9a-f]+)$/;
@@ -41,7 +42,9 @@ async function ensurePrivateDir(dir: string): Promise<void> {
  * Persists one JSON state file as a full snapshot plus an append-only journal.
  *
  * - A save appends one line with everything that changed to `<file>.journal.<id>`. Once the
- *   journal outgrows the snapshot, both are replaced.
+ *   journal outgrows the snapshot, or the snapshot is 30 minutes old, both are replaced. The
+ *   age limit bounds what a reader that ignores the journal (an older release after a crash)
+ *   misses, and how long a change that a store forgot to record stays unsaved.
  * - The snapshot names its journal (`journalId`), so renaming a new snapshot into place is the
  *   single commit point and a journal can never be applied to another snapshot.
  * - A process only appends to a snapshot it wrote itself. After a start, or when another
@@ -57,7 +60,7 @@ export class JournaledFile<Changes, Delta> {
   private savedVersion = 0;
   private journalId: string | null = null;
   private journalBytes = 0;
-  private ownSnapshot: { size: number; mtimeMs: number } | null = null;
+  private ownSnapshot: { size: number; mtimeMs: number; writtenAt: number } | null = null;
 
   private active: Promise<void> = Promise.resolve();
   private queued: Promise<void> | null = null;
@@ -75,6 +78,16 @@ export class JournaledFile<Changes, Delta> {
 
   isDirty(): boolean {
     return this.savedVersion < this.version;
+  }
+
+  /** Whether a periodic save has work: unsaved changes, or a journal that should be folded by now. */
+  needsSave(): boolean {
+    return this.isDirty() || (this.journalId !== null && this.snapshotExpired());
+  }
+
+  /** True for a journal left by a crash, too: its snapshot is not ours. Uses a clock that cannot jump back. */
+  private snapshotExpired(): boolean {
+    return !this.ownSnapshot || performance.now() - this.ownSnapshot.writtenAt >= MAX_JOURNAL_AGE_MS;
   }
 
   private journalPath(id: string): string {
@@ -147,6 +160,11 @@ export class JournaledFile<Changes, Delta> {
       }),
     ]);
     clearTimeout(timer);
+    if (this.journalId !== null && !this.isDirty()) {
+      console.warn(
+        `[${this.label}] Stopped before merging the journal into ${path.basename(this.filePath)}. Nothing is lost, but start and stop once more before switching to an older release.`,
+      );
+    }
     return !this.isDirty();
   }
 
@@ -161,7 +179,7 @@ export class JournaledFile<Changes, Delta> {
         await this.append();
         appended = true;
       }
-      if (!appended || fold || this.journalBytes >= this.journalLimit()) {
+      if (!appended || fold || this.journalBytes >= this.journalLimit() || this.snapshotExpired()) {
         await this.writeSnapshot(fold);
       }
     } catch (err) {
@@ -229,6 +247,7 @@ export class JournaledFile<Changes, Delta> {
     let journalId: string | null = null;
     try {
       const fh = await fsp.open(tmp, "wx", 0o600);
+      const writtenAt = performance.now();
       let version: number;
       let lateLine = "";
       let stat: fs.Stats;
@@ -261,7 +280,7 @@ export class JournaledFile<Changes, Delta> {
       await fsp.rename(tmp, this.filePath);
       this.journalId = journalId;
       this.journalBytes = Buffer.byteLength(lateLine);
-      this.ownSnapshot = { size: stat.size, mtimeMs: stat.mtimeMs };
+      this.ownSnapshot = { size: stat.size, mtimeMs: stat.mtimeMs, writtenAt };
       this.savedVersion = version;
     } catch (err) {
       for (const changes of taken.reverse()) this.source.restoreChanges(changes);
