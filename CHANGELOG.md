@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Faster First Load:** Built JS/CSS are served as prebuilt brotli or gzip with immutable caching, and `GET /api/snapshot` is compressed by `Accept-Encoding`.
+- **Views Load on First Visit:** The Overview no longer downloads the code of every other view. A tab from an older build reloads once when a view's file is gone, a dropped connection shows a Retry panel, and missing `/assets/*` files return `404` instead of the app page.
 
 ## [0.1.0] - 2027-01-01
 

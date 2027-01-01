@@ -125,7 +125,7 @@ Per-node discovery overrides: `llmPorts`, `extraPorts`, `ignoredPorts` in `confi
 
 All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vendor=...` across navigations) and fed by a live WebSocket stream (opting into incremental history protocol v2 via `?protocol=2` with sequence/streamId validation, in-band `resync`, and HTTP `/api/snapshot` fallback/reconnect) in `web/src/lib/useClusterData.tsx` and `web/src/lib/wsClientState.ts`.
 
-Built JS/CSS are served as prebuilt brotli/gzip with immutable caching (`server/contentEncoding.ts`).
+The Overview ships in the entry bundle; every other view is a separate chunk loaded on first visit (`web/src/lib/lazyChunk.tsx`), with one automatic reload when a newer build replaced the tab's chunks and a Retry panel when the connection drops. Built JS/CSS are served as prebuilt brotli/gzip with immutable caching, and a missing `/assets/*` file returns `404` (`server/contentEncoding.ts`).
 
 | Surface / Route | What It Provides | Owning Code |
 | :--- | :--- | :--- |

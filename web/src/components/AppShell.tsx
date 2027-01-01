@@ -25,13 +25,15 @@ import type { NodeSnapshot, PlatformType } from '@shared/types';
 import { APP_VERSION } from '@shared/version';
 import { fmtCompactTokens, fmtRelativeTime, fmtTps, isNum, platformShortLabel } from '@/lib/format';
 import { getGpuLoadState } from '@/lib/gpuState';
+import { lazyChunk } from '@/lib/lazyChunk';
 import { Link, matchNodeRoute, useLocation } from '@/lib/router';
 import { THEMES, useTheme } from '@/lib/theme';
 import { isNodeInitializing, useClusterData } from '@/lib/useClusterData';
 import { getGpuVendorLabel, type GpuVendorFilter } from '@/lib/vendorFilter';
-import { AddNodeModal } from './AddNodeModal';
 import { CommandPalette } from './CommandPalette';
 import { StatusDot } from './ui/Badges';
+
+const AddNodeModal = lazyChunk(() => import('./AddNodeModal').then((m) => m.AddNodeModal));
 
 const NAV_ITEMS = [
   { to: '/', label: 'Overview', icon: LayoutGrid },
@@ -1169,7 +1171,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         onOpenAddNode={() => setAddNodeOpen(true)}
       />
 
-      <AddNodeModal open={addNodeOpen} onClose={() => setAddNodeOpen(false)} />
+      {addNodeOpen && <AddNodeModal open onClose={() => setAddNodeOpen(false)} />}
     </div>
   );
 }

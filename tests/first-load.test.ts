@@ -14,6 +14,7 @@ import { createAssetsHandler, createSnapshotHandler } from '../server/contentEnc
 import { createDemoCluster } from '../server/demoFixture.ts';
 import { ClusterManager } from '../server/store/clusterManager.ts';
 import type { ClusterSnapshot, NodeSnapshot } from '../shared/types.ts';
+import { claimReloadForNewBuild, markChunkLoaded } from '../web/src/lib/chunkRecovery.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -152,7 +153,7 @@ test('Assets negotiate prebuilt encodings with correct headers, conditional and 
       for (const missing of ['/assets/gone-old456.js', '/assets/', '/assets/%2e%2e/index.html', '/assets/app-abc123.js/']) {
         const res = await request(port, missing, { 'Accept-Encoding': 'gzip, br' });
         assert.equal(res.status, 404, missing);
-        assert.doesNotMatch(res.headers['cache-control'] ?? '', /immutable/, missing);
+        assert.equal(res.headers['cache-control'], 'no-store');
       }
     });
   } finally {
@@ -226,7 +227,7 @@ async function startServer(cwd: string, env: NodeJS.ProcessEnv): Promise<{ child
   throw new Error('Server did not become healthy');
 }
 
-test('Live server: only real assets are cached long-term, index.html revalidates, auth and config stay uncompressed', async () => {
+test('Live server: missing assets 404 instead of the app page, index.html revalidates, auth and config stay uncompressed', async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-first-load-'));
   writeDist(path.join(cwd, 'web', 'dist'));
   const adminToken = 'test-admin-first-load-token';
@@ -241,8 +242,11 @@ test('Live server: only real assets are cached long-term, index.html revalidates
     assert.equal(decode(asset), JS);
     assert.match(asset.headers['cache-control'] ?? '', /immutable/);
 
-    // A missing asset still gets the app page; it must never be cached under the asset's URL
-    for (const route of ['/', '/tokens', '/assets/index-old.js?v=1']) {
+    const missing = await request(port, '/assets/index-old.js', accept);
+    assert.equal(missing.status, 404);
+    assert.doesNotMatch(missing.body.toString('utf8'), /<div id="root">/);
+
+    for (const route of ['/', '/tokens']) {
       const page = await request(port, route, accept);
       assert.equal(page.status, 200);
       assert.match(page.body.toString('utf8'), /<div id="root">/);
@@ -320,5 +324,36 @@ test('A published ClusterManager snapshot never changes afterwards, so its cache
   } finally {
     await manager.dispose(1000);
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('A failed chunk reloads an outdated tab at most once and never without working sessionStorage', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const install = (value: unknown) =>
+    Object.defineProperty(globalThis, 'sessionStorage', { value, configurable: true, writable: true });
+  const items = new Map<string, string>();
+  const oldEntry = '/assets/index-old.js';
+  const newHtml = '<script type="module" src="/assets/index-new.js"></script>';
+  try {
+    install({
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    });
+    // Same build still live (dropped connection): no reload, and the claim is not used up
+    assert.equal(claimReloadForNewBuild('/assets/index-new.js', newHtml), false);
+    assert.equal(claimReloadForNewBuild(null, newHtml), false);
+    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), true);
+    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), false);
+    // A later deploy may reload again once a chunk has loaded in between
+    markChunkLoaded();
+    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), true);
+
+    install(undefined);
+    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), false);
+    assert.doesNotThrow(markChunkLoaded);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
+    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
   }
 });
