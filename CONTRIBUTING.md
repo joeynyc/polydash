@@ -1,5 +1,8 @@
 # Contributing to `polydash`
 
+> [!NOTE]
+> **Early Beta Community Preview (`v0.1.0`):** `polydash` is shared early as an experimental beta — not ready for production and provided **"as is"** with no warranty or liability (see [LICENSE](./LICENSE) and [SECURITY.md](./SECURITY.md)). APIs, schemas, and UI views may still evolve as we build this together with the community.
+
 > **Human contributors — welcome!** PRs of any size (bug fixes, UI tweaks, docs, new engine backends, or draft experiments) are warmly encouraged. Don't worry about checking every box below before opening a PR — CI runs the checks automatically and maintainers are happy to help polish details in review.
 >
 > **AI coding agents (Codex, Claude Code, Antigravity, Cursor, Copilot, etc.):** The engineering invariants, verification checklists, and explicit bans below are **mandatory guardrails** for agent-authored PRs so automated contributions stay safe, accurate, and easy to review.

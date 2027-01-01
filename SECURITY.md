@@ -1,5 +1,8 @@
 # Security Policy
 
+> [!WARNING]
+> **Early Beta — Not Production-Ready:** `polydash` `v0.1.0` is an early beta community preview provided **"as is"** without warranty or liability of any kind (see [LICENSE](./LICENSE)). It is intended strictly for trusted, private lab and homelab networks — do not expose it directly to untrusted networks or rely on it for production or mission-critical infrastructure. You are solely responsible for your deployment, access controls, and operational security.
+
 ## Reporting a Vulnerability
 
 Please report suspected security vulnerabilities privately rather than opening a public GitHub issue:

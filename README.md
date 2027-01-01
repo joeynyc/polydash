@@ -1,5 +1,12 @@
 # polydash
 
+> [!WARNING]
+> **Early Beta (`v0.1.0`) — Not Ready for Production Use**
+>
+> `polydash` is an early beta / experimental community preview provided **"as is"**, without warranty of any kind, express or implied (see [LICENSE](./LICENSE)). It is **not** intended or recommended for production, mission-critical, or public internet-exposed environments. You assume full responsibility and risk for any use, deployment, configuration, or operation of this software, and the authors and copyright holders (`Devocracy srl`) accept no responsibility or liability for any damages, outages, data loss, or security incidents arising from its use.
+>
+> We are releasing `polydash` early to invite feedback, bug reports, new engine integrations, and pull requests from the local-AI and homelab community — see [CONTRIBUTING.md](./CONTRIBUTING.md) to get involved!
+
 Real-time telemetry dashboard and read-only agent placement API for heterogeneous AI compute clusters — combining **NVIDIA DGX Spark / Linux GPU** (GB10 Grace Blackwell, multi-GPU Linux workstations, dual-rail 200G RoCEv2) and **Apple Silicon** (Mac Studio / MacBook / Mac mini, Thunderbolt 5 RDMA, MLX & ANE) nodes alongside multi-engine LLM inference servers.
 
 ## AI-Assisted Setup (`AGENTS.md`)

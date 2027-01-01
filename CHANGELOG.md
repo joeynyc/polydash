@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.1.0] - Unreleased
 
-Initial public release of **`polydash`** (`Copyright (c) 2026 Devocracy srl`, MIT License).
+Initial **early-beta community preview** of **`polydash`** (`Copyright (c) 2026 Devocracy srl`, MIT License). Provided **"as is"** without warranty and not yet intended for production use; shared early to gather feedback and community contributions.
 
 ### Highlights
 
