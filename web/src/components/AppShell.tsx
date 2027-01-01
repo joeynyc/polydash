@@ -744,7 +744,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       <div className="flex min-w-0 items-center gap-1.5">
                         <StatusDot
                           status={init ? 'initializing' : stale ? 'degraded' : node.status}
-                          pulse={isFreshOnline || init}
+                          halo={isFreshOnline || init}
                           size="xs"
                         />
                         {!isCompact && (
@@ -896,7 +896,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       ? 'warming'
                       : 'offline'
               }
-              pulse={connection === 'live' && !isStale}
+              halo={connection === 'live' && !isStale}
               size="xs"
             />
             {!isCompact && (
@@ -1085,7 +1085,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
             <StatusDot
               status={isStale ? 'degraded' : connection === 'live' ? 'online' : 'offline'}
-              pulse={connection === 'live' && !isStale}
+              halo={connection === 'live' && !isStale}
               size="xs"
             />
             {isSessionAuthenticated && (

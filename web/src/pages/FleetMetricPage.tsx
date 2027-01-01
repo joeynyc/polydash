@@ -732,7 +732,7 @@ function DecodeDetailView({
                       style={{ backgroundColor: 'var(--bg-track)' }}
                     >
                       <div
-                        className="h-full rounded-full transition-[width] duration-300"
+                        className="h-full rounded-full"
                         style={{
                           width: `${Math.min(100, widthPct)}%`,
                           backgroundColor: hasLiveDecode
@@ -905,7 +905,7 @@ function DecodeDetailView({
                         <span className="inline-flex items-center justify-end gap-1.5">
                           <StatusDot
                             status={nodeOnline ? engine.status : nodeStale ? 'degraded' : 'offline'}
-                            pulse={nodeOnline && engine.status === 'online'}
+                            halo={nodeOnline && engine.status === 'online'}
                             size="xs"
                           />
                           <span
@@ -1197,7 +1197,7 @@ function PrefillDetailView({
                       style={{ backgroundColor: 'var(--bg-track)' }}
                     >
                       <div
-                        className="h-full rounded-full transition-[width] duration-300"
+                        className="h-full rounded-full"
                         style={{
                           width: `${Math.min(100, widthPct)}%`,
                           backgroundColor: hasLivePrefill
@@ -1679,7 +1679,7 @@ function PowerDetailView({
                       style={{ backgroundColor: 'var(--bg-track)' }}
                     >
                       <div
-                        className="h-full rounded-full transition-[width] duration-300"
+                        className="h-full rounded-full"
                         style={{
                           width: `${Math.min(100, widthPct)}%`,
                           backgroundColor: barColor,
@@ -1741,7 +1741,7 @@ function PowerDetailView({
                       <div className="flex items-center gap-1.5">
                         <StatusDot
                           status={grp.status}
-                          pulse={grp.status === 'online'}
+                          halo={grp.status === 'online'}
                           size="xs"
                         />
                         <span
@@ -1901,7 +1901,7 @@ function PowerDetailView({
                               ? 'degraded'
                               : row.node.status
                         }
-                        pulse={row.online && !row.stale}
+                        halo={row.online && !row.stale}
                         size="xs"
                       />
                       <span>{shortNodeName(row.node.name)}</span>
@@ -2338,7 +2338,7 @@ function MemoryDetailView({
                                 ? 'degraded'
                                 : row.node.status
                           }
-                          pulse={row.online && !row.stale}
+                          halo={row.online && !row.stale}
                           size="xs"
                         />
                         <span>{shortNodeName(row.node.name)}</span>
@@ -2777,7 +2777,7 @@ function RequestsDetailView({
                               style={{ backgroundColor: 'var(--bg-track)' }}
                             >
                               <div
-                                className="h-full rounded-full transition-[width] duration-300"
+                                className="h-full rounded-full"
                                 style={{
                                   width: `${capPct}%`,
                                   backgroundColor:
@@ -2879,7 +2879,7 @@ function RequestsDetailView({
                   <span className="flex min-w-0 items-center gap-1">
                     <StatusDot
                       status={init ? 'initializing' : stale ? 'degraded' : node.status}
-                      pulse={isFreshOnline}
+                      halo={isFreshOnline}
                       size="xs"
                     />
                     <span
@@ -2919,7 +2919,7 @@ function RequestsDetailView({
                     style={{ backgroundColor: 'var(--bg-track)' }}
                   >
                     <div
-                      className="h-full rounded-full transition-[width] duration-300"
+                      className="h-full rounded-full"
                       style={{
                         width: `${gpuState.pct ?? 0}%`,
                         backgroundColor: gpuState.barColor,

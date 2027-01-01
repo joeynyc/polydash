@@ -71,14 +71,14 @@ function resolveNodeStatusDisplay(
 ): {
   label: string;
   dot: 'online' | 'degraded' | 'offline' | 'sleeping' | 'initializing' | 'disabled';
-  pulse: boolean;
+  halo: boolean;
   tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 } {
   if (!configNode.enabled) {
     return {
       label: 'Disabled',
       dot: 'disabled',
-      pulse: false,
+      halo: false,
       tone: 'neutral',
     };
   }
@@ -86,7 +86,7 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Pending',
       dot: 'initializing',
-      pulse: true,
+      halo: true,
       tone: 'info',
     };
   }
@@ -94,7 +94,7 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Initializing',
       dot: 'initializing',
-      pulse: true,
+      halo: true,
       tone: 'info',
     };
   }
@@ -102,7 +102,7 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Offline',
       dot: 'offline',
-      pulse: false,
+      halo: false,
       tone: 'danger',
     };
   }
@@ -110,7 +110,7 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Stale',
       dot: 'degraded',
-      pulse: false,
+      halo: false,
       tone: 'warning',
     };
   }
@@ -118,7 +118,7 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Degraded',
       dot: 'degraded',
-      pulse: false,
+      halo: false,
       tone: 'warning',
     };
   }
@@ -126,14 +126,14 @@ function resolveNodeStatusDisplay(
     return {
       label: 'Sleeping',
       dot: 'sleeping',
-      pulse: false,
+      halo: false,
       tone: 'info',
     };
   }
   return {
     label: 'Online',
     dot: 'online',
-    pulse: true,
+    halo: true,
     tone: 'success',
   };
 }
@@ -828,7 +828,7 @@ export function FleetManagePage() {
                             <span className="inline-flex items-center gap-1.5">
                               <StatusDot
                                 status={dot}
-                                pulse={dot === 'online' || dot === 'initializing'}
+                                halo={dot === 'online' || dot === 'initializing'}
                                 size="xs"
                               />
                               <span
@@ -1035,7 +1035,7 @@ export function FleetManagePage() {
                               ) : (
                                 <StatusDot
                                   status={statusInfo.dot}
-                                  pulse={statusInfo.pulse}
+                                  halo={statusInfo.halo}
                                   size="sm"
                                 />
                               )}

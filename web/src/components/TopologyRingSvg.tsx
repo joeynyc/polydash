@@ -346,6 +346,10 @@ export function TopologyRingSvg({
           const totalBps = (link.rxBytesPerSec ?? 0) + (link.txBytesPerSec ?? 0);
           const active = totalBps > 50_000;
           const isTb = link.kind === 'thunderbolt';
+          // One arrowhead per direction that carries traffic. Thunderbolt counters may be read
+          // from either peer, so their tx/rx cannot be mapped to an end: show both ways.
+          const sends = isTb || (link.txBytesPerSec ?? 0) > 25_000;
+          const receives = isTb || (link.rxBytesPerSec ?? 0) > 25_000;
           const isInferred = link.inferred === true;
           const activeStroke = isTb ? 'var(--status-violet)' : 'var(--status-info)';
           const stroke =
@@ -371,6 +375,12 @@ export function TopologyRingSvg({
           const ny = uy * 2.5;
           const midX = (a.x + b.x) / 2 + ox;
           const midY = (a.y + b.y) / 2 + oy;
+          const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+          // Arrow tips stop just outside the node boxes, clear of the throughput pill
+          const boxEdge =
+            Math.min(nodeBoxW / Math.abs(dx), nodeBoxH / Math.abs(dy)) * (len / 2);
+          const arrowTip = len / 2 - boxEdge - 2;
+          const arrowW = compact ? 4 : 5;
 
           const basePillText = active
             ? fmtRateBytes(totalBps)
@@ -436,16 +446,28 @@ export function TopologyRingSvg({
               )}
 
               {active && !isInferred && (
-                <line
-                  x1={a.x + ox}
-                  y1={a.y + oy}
-                  x2={b.x + ox}
-                  y2={b.y + oy}
-                  stroke={activeStroke}
-                  strokeWidth={2}
-                  strokeDasharray="4 8"
-                  className="animate-roce-flow"
-                />
+                <>
+                  <line
+                    x1={a.x + ox}
+                    y1={a.y + oy}
+                    x2={b.x + ox}
+                    y2={b.y + oy}
+                    stroke={activeStroke}
+                    strokeWidth={2}
+                    strokeDasharray="4 8"
+                  />
+                  <g
+                    transform={`translate(${midX}, ${midY}) rotate(${angle})`}
+                    fill={activeStroke}
+                  >
+                    {sends && (
+                      <path d={`M${arrowTip},0 l${-arrowW * 2},${-arrowW} v${arrowW * 2} Z`} />
+                    )}
+                    {receives && (
+                      <path d={`M${-arrowTip},0 l${arrowW * 2},${-arrowW} v${arrowW * 2} Z`} />
+                    )}
+                  </g>
+                </>
               )}
 
               {/* Link rate / live throughput pill */}
@@ -519,7 +541,6 @@ export function TopologyRingSvg({
                 stroke="var(--accent)"
                 strokeWidth={2}
                 strokeDasharray="5 4"
-                className="animate-roce-flow"
               />
               <g transform={`translate(${midX}, ${midY})`}>
                 <rect

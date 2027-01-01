@@ -37,7 +37,7 @@ export function MicroBar({
     >
       {isNum(value) && pct > 0 && (
         <div
-          className="h-full rounded-full transition-all duration-300"
+          className="h-full rounded-full"
           style={{
             width: `${pct}%`,
             backgroundColor: barColor,

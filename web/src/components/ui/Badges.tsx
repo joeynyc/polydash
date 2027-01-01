@@ -10,11 +10,11 @@ import { engineLabel, platformShortLabel } from '@/lib/format';
 
 export function StatusDot({
   status,
-  pulse = false,
+  halo = false,
   size = 'sm',
 }: {
   status: NodeStatus | 'online' | 'warming' | 'degraded' | 'offline' | 'initializing';
-  pulse?: boolean;
+  halo?: boolean;
   size?: 'xs' | 'sm' | 'md';
 }) {
   const color =
@@ -29,16 +29,12 @@ export function StatusDot({
   const dim = size === 'xs' ? 'h-1.5 w-1.5' : size === 'md' ? 'h-2.5 w-2.5' : 'h-2 w-2';
 
   return (
-    <span className="relative inline-flex shrink-0 items-center justify-center">
-      {pulse && (status === 'online' || status === 'initializing') && (
-        <span
-          className={`animate-pulse-live absolute inline-flex rounded-full ${dim}`}
-          style={{ backgroundColor: color, opacity: 0.45 }}
-        />
-      )}
+    <span className="inline-flex shrink-0 items-center justify-center">
       <span
-        className={`relative inline-block rounded-full ${dim}`}
-        style={{ backgroundColor: color }}
+        className={`inline-block rounded-full bg-current ${dim} ${
+          halo && (status === 'online' || status === 'initializing') ? 'live-halo' : ''
+        }`}
+        style={{ color }}
       />
     </span>
   );

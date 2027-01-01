@@ -139,7 +139,7 @@ export function KioskPage() {
           <div className="flex items-center gap-2">
             <StatusDot
               status={isStale ? 'degraded' : connection === 'live' ? 'online' : 'offline'}
-              pulse={connection === 'live' && !isStale}
+              halo={connection === 'live' && !isStale}
             />
             <span className="text-sm font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
               polydash

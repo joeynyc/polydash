@@ -591,7 +591,7 @@ export function NodeDetailPage({ nodeId }: { nodeId: string }) {
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
               </Link>
-              <StatusDot status={dotStatus} pulse={isFreshOnline || initializing} size="md" />
+              <StatusDot status={dotStatus} halo={isFreshOnline || initializing} size="md" />
               <h1
                 className="text-lg font-bold tracking-tight"
                 style={{ color: 'var(--text-primary)' }}
@@ -2578,10 +2578,10 @@ function AppleSiliconComputeSection({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      activeAneWorkload.isLiveActive || aneIsDrawing ? 'animate-pulse-live' : ''
+                    className={`h-2 w-2 shrink-0 rounded-full bg-current ${
+                      activeAneWorkload.isLiveActive || aneIsDrawing ? 'live-halo' : ''
                     }`}
-                    style={{ backgroundColor: 'var(--status-cyan)' }}
+                    style={{ color: 'var(--status-cyan)' }}
                   />
                   <span
                     className="truncate text-[11.5px] font-semibold"

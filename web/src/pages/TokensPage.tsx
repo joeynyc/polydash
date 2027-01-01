@@ -532,7 +532,7 @@ function StackedTokenBar({
     >
       {barWidthPct > 0 && (
         <div
-          className="flex h-full overflow-hidden rounded-full transition-[width] duration-300"
+          className="flex h-full overflow-hidden rounded-full"
           style={{ width: `${Math.min(100, barWidthPct)}%` }}
         >
           {outPct > 0 && (
@@ -4675,7 +4675,7 @@ function DailyVolumeChart({
                       {/* Stacked Bar Segments (bottom-to-top: Output -> Uncached -> Cached) */}
                       {totalHeightPct > 0 ? (
                         <div
-                          className="mx-auto flex w-full max-w-[36px] flex-col-reverse overflow-hidden rounded-t-[3px] transition-[height,opacity] duration-200"
+                          className="mx-auto flex w-full max-w-[36px] flex-col-reverse overflow-hidden rounded-t-[3px] transition-opacity duration-200"
                           style={{
                             height: `${totalHeightPct}%`,
                             opacity: hoveredIdx !== null && !isHovered ? 0.55 : 1,
