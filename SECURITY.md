@@ -7,7 +7,7 @@
 
 Please report suspected security vulnerabilities privately rather than opening a public GitHub issue:
 
-- **GitHub Security Advisories (preferred):** [https://github.com/localarena/polydash/security/advisories/new](https://github.com/localarena/polydash/security/advisories/new) (private advisory reporting will be enabled when the repository becomes public)
+- **GitHub Security Advisories (preferred):** [https://github.com/localarena/polydash/security/advisories/new](https://github.com/localarena/polydash/security/advisories/new)
 
 Include as much detail as possible to reproduce the issue (affected endpoint/component, configuration flags, proof-of-concept steps, and impact assessment). We aim to acknowledge reports promptly and coordinate a fix before public disclosure.
 
