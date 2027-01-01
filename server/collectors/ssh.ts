@@ -17,6 +17,8 @@ export type SshMuxChannel = "default" | "optional";
 export interface SshExecOptions {
   signal?: AbortSignal;
   channel?: SshMuxChannel;
+  /** `latin1` keeps one character per byte so callers can slice by byte length. */
+  encoding?: "utf8" | "latin1";
 }
 
 export interface LocalExecOptions {
@@ -411,6 +413,7 @@ function runProcessCancellable(
   timeoutMs: number,
   signal?: AbortSignal,
   useProcessGroup = false,
+  encoding: "utf8" | "latin1" = "utf8",
 ): Promise<SpawnRunResult> {
   const start = Date.now();
 
@@ -653,7 +656,7 @@ function runProcessCancellable(
 
     child.on("close", (code, exitSignal) => {
       const durationMs = Date.now() - start;
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stdout = Buffer.concat(stdoutChunks).toString(encoding);
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
 
       if (aborted) {
@@ -931,7 +934,7 @@ function runSshOnce(
   controlPath: string,
   command: string,
   timeoutMs: number,
-  signal?: AbortSignal,
+  options?: SshExecOptions,
 ): Promise<SpawnRunResult> {
   const connectTimeoutSec = Math.max(
     1,
@@ -963,7 +966,14 @@ function runSshOnce(
   // Always separate SSH options from destination and remote command
   args.push("--", target, command);
 
-  return runProcessCancellable("ssh", args, timeoutMs, signal);
+  return runProcessCancellable(
+    "ssh",
+    args,
+    timeoutMs,
+    options?.signal,
+    false,
+    options?.encoding,
+  );
 }
 
 /**
@@ -1027,7 +1037,7 @@ export async function sshExec(
     controlPath,
     command,
     rem1,
-    signal,
+    options,
   );
   if (attempt1.ok) {
     return attempt1.result;
@@ -1093,7 +1103,7 @@ export async function sshExec(
       controlPath,
       command,
       rem2,
-      signal,
+      options,
     );
     if (attempt2.ok) {
       return attempt2.result;
@@ -1287,17 +1297,15 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * Fallback HTTP GET executed on the remote host via curl over the multiplexed SSH socket.
- * Used when a service binds only loopback (127.0.0.1 / ::1) or direct HTTP fails.
- */
-export async function sshHttpGet(
-  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+const CURL_META_MARKER = "\n__POLYDASH_META__:";
+
+/** Build the remote curl command for one GET, or null when any input is unsafe. */
+function buildCurlCommand(
   port: number,
   urlPath: string,
-  timeoutSec = 2,
-  options?: SshExecOptions & { probeHost?: string | null },
-): Promise<HttpProbeResponse | null> {
+  clampedTimeoutSec: number,
+  probeHost?: string | null,
+): string | null {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
@@ -1309,23 +1317,62 @@ export async function sshHttpGet(
   }
 
   let formattedProbeHost = "127.0.0.1";
-  if (options?.probeHost) {
+  if (probeHost) {
     try {
-      formattedProbeHost = formatHostForUrl(options.probeHost);
+      formattedProbeHost = formatHostForUrl(probeHost);
     } catch {
       return null;
     }
   }
 
   const safePath = urlPath.startsWith("/") ? urlPath : `/${urlPath}`;
-  const clampedTimeoutSec = Math.max(
-    1,
-    Math.min(30, Number.isFinite(timeoutSec) ? Math.ceil(timeoutSec) : 2),
-  );
   const url = `http://${formattedProbeHost}:${port}${safePath}`;
   // Output status + content-type header marker followed by body, separating args from URL via `--`
   // Use `-g` (--globoff) so bracketed IPv6 URLs like `http://[::1]:port/...` are never globbed.
-  const cmd = `curl -sS -g --max-time ${clampedTimeoutSec} -w '\\n__POLYDASH_META__:%{http_code}|%{content_type}' -- ${shellSingleQuote(url)} 2>/dev/null`;
+  return `curl -sS -g --max-time ${clampedTimeoutSec} -w '\\n__POLYDASH_META__:%{http_code}|%{content_type}' -- ${shellSingleQuote(url)} 2>/dev/null`;
+}
+
+function parseCurlOutput(stdout: string): HttpProbeResponse | null {
+  const idx = stdout.lastIndexOf(CURL_META_MARKER);
+  if (idx === -1) return null;
+  const body = stdout.slice(0, idx);
+  const meta = stdout.slice(idx + CURL_META_MARKER.length).trim();
+  const [statusStr, contentType = ""] = meta.split("|");
+  const status = Number(statusStr);
+  if (!Number.isFinite(status) || status === 0) return null;
+  return {
+    status,
+    contentType: contentType.toLowerCase(),
+    body,
+  };
+}
+
+function clampCurlTimeoutSec(timeoutSec: number): number {
+  return Math.max(
+    1,
+    Math.min(30, Number.isFinite(timeoutSec) ? Math.ceil(timeoutSec) : 2),
+  );
+}
+
+/**
+ * Fallback HTTP GET executed on the remote host via curl over the multiplexed SSH socket.
+ * Used when a service binds only loopback (127.0.0.1 / ::1) or direct HTTP fails.
+ */
+export async function sshHttpGet(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  port: number,
+  urlPath: string,
+  timeoutSec = 2,
+  options?: SshExecOptions & { probeHost?: string | null },
+): Promise<HttpProbeResponse | null> {
+  const clampedTimeoutSec = clampCurlTimeoutSec(timeoutSec);
+  const cmd = buildCurlCommand(
+    port,
+    urlPath,
+    clampedTimeoutSec,
+    options?.probeHost,
+  );
+  if (cmd === null) return null;
   try {
     const { stdout } = await sshExec(
       node,
@@ -1333,21 +1380,122 @@ export async function sshHttpGet(
       (clampedTimeoutSec + 2) * 1000,
       options,
     );
-    const marker = "\n__POLYDASH_META__:";
-    const idx = stdout.lastIndexOf(marker);
-    if (idx === -1) return null;
-    const body = stdout.slice(0, idx);
-    const meta = stdout.slice(idx + marker.length).trim();
-    const [statusStr, contentType = ""] = meta.split("|");
-    const status = Number(statusStr);
-    if (!Number.isFinite(status) || status === 0) return null;
-    return {
-      status,
-      contentType: contentType.toLowerCase(),
-      body,
-    };
+    return parseCurlOutput(stdout);
   } catch {
     return null;
+  }
+}
+
+export interface SshHttpRequest {
+  port: number;
+  urlPath: string;
+  probeHost: string;
+  /** Requests in one lane run one after another; lanes run in parallel. */
+  lane: number;
+}
+
+/**
+ * - `null`: the GET failed, exactly as `sshHttpGet` reports it
+ * - `"skipped"`: not tried, because an earlier GET in its lane failed
+ * - `"unusable"`: too large or cut off, so the answer is unknown
+ */
+export type SshBatchResult = HttpProbeResponse | null | "skipped" | "unusable";
+
+const BATCH_START = "===POLYDASH_HTTP_BATCH===\n";
+const BATCH_END = "===END===";
+/** Cap per response, trailer included; larger bodies need their own sshHttpGet. */
+const MAX_BATCH_RESPONSE_BYTES = 512 * 1024;
+const BATCH_FRAME_RE = /(\d{1,4}) (\d{1,7})\n/y;
+
+/**
+ * POSIX sh script running each lane of curl commands in parallel. A lane stops
+ * at its first failure, so a hung port costs one curl timeout. Lanes buffer
+ * their output in a shell variable, so they never wait for each other, and the
+ * nested pipelines print them in turn without remote temp files. Frames are
+ * `<index> <byte length>\n<bytes>|<curl exit code>`, so a body can hold
+ * anything, including text that looks like a frame.
+ */
+export function buildHttpBatchScript(
+  requests: Array<{ command: string; lane: number }>,
+): string {
+  const lanes = new Map<number, string[]>();
+  for (const [i, { command, lane }] of requests.entries()) {
+    const steps = lanes.get(lane) ?? [];
+    steps.push(`pd_get ${i} ${command}`);
+    lanes.set(lane, steps);
+  }
+  let body = ":";
+  for (const steps of lanes.values()) {
+    body = `{ o=; ${steps.join(" && ")}; printf %s "$o"; } | { ${body}; cat; }`;
+  }
+  return `LC_ALL=C; export LC_ALL
+pd_get() {
+  i=$1; shift
+  b=$({ "$@" </dev/null; printf '|%s' "$?"; } | head -c ${MAX_BATCH_RESPONSE_BYTES})
+  o="$o$i \${#b}
+$b"
+  case $b in *'|0') ;; *) return 1 ;; esac
+}
+printf '${BATCH_START.trim()}\\n'
+${body}
+printf '${BATCH_END}'`;
+}
+
+/** Split latin1-decoded batch output into one result per request. */
+export function parseHttpBatch(stdout: string, count: number): SshBatchResult[] {
+  const out = new Array<SshBatchResult>(count).fill("skipped");
+  const start = stdout.indexOf(BATCH_START);
+  let pos = start + BATCH_START.length;
+  while (start !== -1) {
+    BATCH_FRAME_RE.lastIndex = pos;
+    const frame = BATCH_FRAME_RE.exec(stdout);
+    if (!frame) break;
+    const from = BATCH_FRAME_RE.lastIndex;
+    pos = from + Number(frame[2]);
+    const bytes = stdout.slice(from, pos);
+    const exit = /\|(\d{1,3})$/.exec(bytes);
+    out[Number(frame[1])] =
+      !exit || bytes.length >= MAX_BATCH_RESPONSE_BYTES
+        ? "unusable"
+        : exit[1] !== "0"
+          ? null
+          : parseCurlOutput(
+              Buffer.from(bytes.slice(0, exit.index), "latin1").toString("utf8"),
+            );
+  }
+  // Frames must run up to the end marker, or part of the output is missing.
+  if (start === -1 || stdout.slice(pos).trim() !== BATCH_END) {
+    return out.fill("unusable");
+  }
+  return out;
+}
+
+/** Run several remote GETs in one SSH command. Results match `requests` by index. */
+export async function sshHttpBatch(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  requests: SshHttpRequest[],
+  timeoutSec: number,
+  signal: AbortSignal,
+): Promise<SshBatchResult[]> {
+  const clampedTimeoutSec = clampCurlTimeoutSec(timeoutSec);
+  const script = buildHttpBatchScript(
+    requests.map((r) => ({
+      lane: r.lane,
+      command:
+        buildCurlCommand(r.port, r.urlPath, clampedTimeoutSec, r.probeHost) ??
+        "false",
+    })),
+  );
+  try {
+    const { stdout } = await sshExec(
+      node,
+      `sh -c ${shellSingleQuote(script)}`,
+      (clampedTimeoutSec + 2) * 1000,
+      { signal, encoding: "latin1" },
+    );
+    return parseHttpBatch(stdout, requests.length);
+  } catch {
+    return requests.map(() => "unusable");
   }
 }
 

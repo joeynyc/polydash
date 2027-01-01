@@ -30,6 +30,7 @@ import {
   isKaiLlmProcess,
   resolveListeningEndpoint,
   resolveUniquePortContainer,
+  type SshProbeBatch,
 } from "./engineProbe.ts";
 import { DEFAULT_LUCEBOX_WEBUI_PORT } from "./luceboxCollector.ts";
 import {
@@ -857,6 +858,7 @@ export class DgxCollector implements NodeCollector {
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
+  private sshBatch: SshProbeBatch | null = null;
 
   constructor(
     config: NodeConfig,
@@ -881,6 +883,10 @@ export class DgxCollector implements NodeCollector {
     if (this.coreAbort) {
       this.coreAbort.abort();
       this.coreAbort = null;
+    }
+    if (this.sshBatch) {
+      this.sshBatch.controller.abort();
+      this.sshBatch = null;
     }
     if (this.slowAbort) {
       this.slowAbort.abort();
@@ -1109,6 +1115,11 @@ export class DgxCollector implements NodeCollector {
 
     const coreCtrl = new AbortController();
     this.coreAbort = coreCtrl;
+    const sshBatch = this.engineProbe.startSshBatch(
+      cfg,
+      this.slowCache.listeningPorts,
+    );
+    this.sshBatch = sshBatch;
 
     try {
       const fastRes = await this.execScript(
@@ -1299,6 +1310,7 @@ export class DgxCollector implements NodeCollector {
           this.slowCache.listeningPorts,
           this.slowCache.rawContainers,
           reachableHost,
+          sshBatch,
         );
       } catch {
         httpEngines = [];
@@ -1429,6 +1441,12 @@ export class DgxCollector implements NodeCollector {
         })),
       };
       return this.lastSnapshot;
+    } finally {
+      // Stop a batch that outlived its poll (failed core, superseded config)
+      sshBatch?.controller.abort();
+      if (this.sshBatch === sshBatch) {
+        this.sshBatch = null;
+      }
     }
   }
 

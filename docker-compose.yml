@@ -20,6 +20,7 @@ services:
       POLYDASH_ALLOWED_ORIGINS: ${POLYDASH_ALLOWED_ORIGINS:-}
       POLYDASH_TRUST_PROXY: ${POLYDASH_TRUST_PROXY:-}
       POLYDASH_OPENROUTER_PRICING: ${POLYDASH_OPENROUTER_PRICING:-}
+      POLYDASH_SSH_BATCH: ${POLYDASH_SSH_BATCH:-}
       POLYDASH_SSH_STAGE_ROOT: /run/polydash-ssh
       POLYDASH_REQUIRE_TMPFS_STAGING: "1"
     # Stage SSH credentials purely in RAM so private keys never persist in the container layer

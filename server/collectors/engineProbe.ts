@@ -27,9 +27,11 @@ import {
   directHttpGet,
   formatHostForUrl,
   normalizeHostForSsh,
+  sshHttpBatch,
   sshHttpGet,
   stripIpv6Brackets,
   type HttpProbeResponse,
+  type SshHttpRequest,
 } from "./ssh.ts";
 
 const IGNORED_PORTS = new Set<number>([
@@ -163,6 +165,9 @@ const MAX_CONCURRENT_GLOBAL = 8; // Global probe concurrency cap (H8)
 const NODE_DISCOVERY_DEADLINE_MS = 6_000; // Per-node overall discovery deadline (H8)
 const DIRECT_BREAKER_THRESHOLD = 3;
 const DIRECT_BREAKER_COOLDOWN_MS = 60_000; // Half-open retry after 60s (M6)
+const MAX_SSH_BATCH_REQUESTS = 36; // Paths per batched SSH command (12 ports x 3 standard paths)
+const SSH_BATCH_LANES_PER_ENGINE = 3; // Same per-engine concurrency as the standard parallel probe
+const SSH_BATCH_COOLDOWN_MS = 60_000; // Keep an engine on per-path SSH after an unusable batch
 const PROBE_STATE_TTL_MS = 30 * 60 * 1000; // 30m TTL eviction (M11)
 const KAILLM_CONTAINER_GRACE_MS = 90_000; // Bounded grace window for transient slow-poll Docker omission
 const MAX_COUNTER_ENTRIES = 500;
@@ -215,6 +220,43 @@ interface ProbeTarget {
   processHint: string | null;
   pids: number[];
   priority: number;
+  /** Results of this poll's SSH batch, by path. */
+  batched?: { startedAt: number; responses: BatchedResponses };
+  /** Paths answered over SSH this poll without trying direct HTTP first. */
+  sshPaths: Set<string>;
+}
+
+/** `null` means the GET failed; a missing path was not tried. */
+type BatchedResponses = Map<string, HttpProbeResponse | null>;
+
+/** What a verified engine needed over SSH last poll; only valid for the same listener. */
+interface SshPlan {
+  listener: string;
+  paths: string[];
+  retryAt: number;
+  lastSeenAt: number;
+}
+
+/** One poll's SSH batch, started before the engines are probed. */
+export interface SshProbeBatch {
+  startedAt: number;
+  controller: AbortController;
+  /** By port. `responses` is null when any of that engine's output is unusable. */
+  engines: Map<
+    number,
+    { listener: string; responses: Promise<BatchedResponses | null> }
+  >;
+}
+
+function listenerKey(node: NodeConfig, target: ProbeTarget): string {
+  return JSON.stringify([
+    node.sshUser,
+    node.host,
+    node.sshPort,
+    target.pids,
+    target.processHint,
+    target.loopbackHost,
+  ]);
 }
 
 function safeNormalizeHost(host: string | null | undefined): string | null {
@@ -2151,6 +2193,10 @@ export class EngineProbe {
   >();
   private modelActivity = new Map<string, Map<string, ModelActivityRecord>>();
   private directBreaker = new Map<string, DirectBreakerState>();
+  private readonly sshBatching = /^(1|true|yes)$/i.test(
+    (process.env.POLYDASH_SSH_BATCH ?? "").trim(),
+  );
+  private sshPlans = new Map<string, SshPlan>();
   private globalSemaphore = new AsyncSemaphore(MAX_CONCURRENT_GLOBAL);
   private hostSemaphores = new Map<string, AsyncSemaphore>();
   private lastPruneTs = 0;
@@ -2197,6 +2243,9 @@ export class EngineProbe {
     }
     for (const k of Array.from(this.directBreaker.keys())) {
       if (k.startsWith(prefix)) this.directBreaker.delete(k);
+    }
+    for (const k of Array.from(this.sshPlans.keys())) {
+      if (k.startsWith(prefix)) this.sshPlans.delete(k);
     }
     const sem = this.hostSemaphores.get(nodeId);
     if (sem && sem.isIdle()) {
@@ -2287,6 +2336,16 @@ export class EngineProbe {
       MAX_BREAKER_ENTRIES,
       (st) => st.lastTouchedAt,
       (st) => !st.halfOpenInFlight,
+    );
+
+    // 2b. Prune sshPlans by TTL & cap
+    for (const [k, plan] of this.sshPlans.entries()) {
+      if (now - plan.lastSeenAt > PROBE_STATE_TTL_MS) this.sshPlans.delete(k);
+    }
+    pruneBoundedMap(
+      this.sshPlans,
+      MAX_COUNTER_ENTRIES,
+      (plan) => plan.lastSeenAt,
     );
 
     // 3. Prune modelActivity by TTL & caps
@@ -2561,6 +2620,7 @@ export class EngineProbe {
           processHint: lp.process,
           pids: validPid !== null ? [validPid] : [],
           priority,
+          sshPaths: new Set(),
         });
       } else {
         if (!isLoopback) {
@@ -2595,6 +2655,7 @@ export class EngineProbe {
         processHint: null,
         pids: [],
         priority: 3,
+        sshPaths: new Set(),
       });
     }
 
@@ -2603,12 +2664,98 @@ export class EngineProbe {
       .slice(0, MAX_CANDIDATE_PORTS);
   }
 
+  /**
+   * Opt-in (`POLYDASH_SSH_BATCH`): fetch, in one SSH command, every path that
+   * verified engines on this node needed over SSH last poll. Collectors start it
+   * beside the core command, so the hardware sample never waits for it. Engines
+   * without a plan, or whose output is unusable, go through per-path SSH in
+   * `probeNodeEngines`.
+   */
+  startSshBatch(
+    node: NodeConfig,
+    listeningPorts: ListeningPort[],
+  ): SshProbeBatch | null {
+    if (!this.sshBatching || node.isLocal || node.connection === "local") {
+      return null;
+    }
+    const startedAt = Date.now();
+    const requests: SshHttpRequest[] = [];
+    const planned: Array<{ port: number; plan: SshPlan; offset: number }> = [];
+    for (const target of this.discoverTargets(node, listeningPorts)) {
+      const plan = this.sshPlans.get(`${node.id}:${target.port}`);
+      if (
+        !plan ||
+        plan.listener !== listenerKey(node, target) ||
+        startedAt < plan.retryAt ||
+        requests.length + plan.paths.length > MAX_SSH_BATCH_REQUESTS
+      ) {
+        continue;
+      }
+      const firstLane = planned.length * SSH_BATCH_LANES_PER_ENGINE;
+      planned.push({ port: target.port, plan, offset: requests.length });
+      for (const [i, urlPath] of plan.paths.entries()) {
+        requests.push({
+          port: target.port,
+          urlPath,
+          probeHost: target.loopbackHost ?? "127.0.0.1",
+          lane: firstLane + (i % SSH_BATCH_LANES_PER_ENGINE),
+        });
+      }
+    }
+    if (requests.length === 0) return null;
+
+    const controller = new AbortController();
+    const fetched = sshHttpBatch(node, requests, 2, controller.signal);
+    const engines: SshProbeBatch["engines"] = new Map();
+    for (const { port, plan, offset } of planned) {
+      const responses = fetched.then((all) => {
+        const byPath: BatchedResponses = new Map();
+        for (const [i, urlPath] of plan.paths.entries()) {
+          const res = all[offset + i];
+          if (res === "unusable") return null;
+          if (res !== "skipped") byPath.set(urlPath, res);
+        }
+        return byPath;
+      });
+      engines.set(port, { listener: plan.listener, responses });
+    }
+    return { startedAt, controller, engines };
+  }
+
+  /** Remember which paths to batch next poll, or forget an engine that is gone. */
+  private recordSshPlan(
+    key: string,
+    listener: string,
+    target: ProbeTarget,
+    verified: boolean,
+    batchFailed: boolean,
+  ): void {
+    if (!this.sshBatching) return;
+    if (!verified || target.sshPaths.size === 0) {
+      this.sshPlans.delete(key);
+      return;
+    }
+    const now = Date.now();
+    const prev = this.sshPlans.get(key);
+    this.sshPlans.set(key, {
+      listener,
+      paths: [...target.sshPaths],
+      retryAt: batchFailed
+        ? now + SSH_BATCH_COOLDOWN_MS
+        : prev?.listener === listener
+          ? prev.retryAt
+          : 0,
+      lastSeenAt: now,
+    });
+  }
+
   async probeNodeEngines(
     node: NodeConfig,
     directHost: string | null,
     listeningPorts: ListeningPort[],
     containers: ContainerInfo[],
     reachableHost?: string | null,
+    sshBatch?: SshProbeBatch | null,
   ): Promise<EngineSnapshot[]> {
     const now = Date.now();
     this.pruneCaches(now);
@@ -2636,6 +2783,18 @@ export class EngineProbe {
     const settled = await Promise.allSettled(
       targets.map(async (target) => {
         if (Date.now() >= deadlineMs) return null;
+        const listener = listenerKey(node, target);
+        const planned = sshBatch?.engines.get(target.port);
+        let batchFailed = false;
+        if (sshBatch && planned?.listener === listener) {
+          const responses = await planned.responses;
+          if (sshBatch.controller.signal.aborted) return null;
+          if (responses) {
+            target.batched = { startedAt: sshBatch.startedAt, responses };
+          } else {
+            batchFailed = true;
+          }
+        }
         return hostSem.run(() =>
           this.globalSemaphore.run(async () => {
             if (Date.now() >= deadlineMs) return null;
@@ -2645,6 +2804,13 @@ export class EngineProbe {
               target,
               containers,
               deadlineMs,
+            );
+            this.recordSshPlan(
+              `${node.id}:${target.port}`,
+              listener,
+              target,
+              probed?.engine.httpReachable === true,
+              batchFailed,
             );
             if (!probed) return null;
             const { engine, directNonLoopbackHosts } = probed;
@@ -2892,15 +3058,25 @@ export class EngineProbe {
       };
     }
 
+    // Added before the request so plans keep request order; failures are dropped
+    if (!canDirectNonLoopback) target.sshPaths.add(urlPath);
+    const batchedRes = target.batched?.responses.get(urlPath);
+    if (batchedRes !== undefined) {
+      if (batchedRes === null) target.sshPaths.delete(urlPath);
+      return { res: batchedRes, via: "ssh-tunnel", directHostProbed: null };
+    }
+
     // Fallback to SSH curl (strictly validating host/user/port before SSH invocation — C1)
     const sshRemainingMs = deadlineMs - Date.now();
     if (sshRemainingMs < 500 || safeNormalizeHost(node.host) === null) {
+      target.sshPaths.delete(urlPath);
       return { res: null, via: "ssh-tunnel", directHostProbed: null };
     }
     const sshTimeoutSec = Math.max(1, Math.min(2, Math.floor(sshRemainingMs / 1000)));
     const res = await sshHttpGet(node, target.port, urlPath, sshTimeoutSec, {
       probeHost: preferredLoopback,
     });
+    if (!res) target.sshPaths.delete(urlPath);
     return { res, via: "ssh-tunnel", directHostProbed: null };
   }
 
@@ -2988,7 +3164,8 @@ export class EngineProbe {
     engine: EngineSnapshot;
     directNonLoopbackHosts: Set<string>;
   } | null> {
-    const now = Date.now();
+    // Batched counters were sampled when the batch started, so rates use that time.
+    const now = target.batched?.startedAt ?? Date.now();
     const engineId = `${node.id}:${target.port}`;
     const matchedContainer = resolveUniquePortContainer(containers, target.port);
     const containerName = matchedContainer?.name ?? null;
