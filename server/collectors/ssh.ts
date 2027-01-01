@@ -1190,10 +1190,23 @@ async function readBoundedFetchText(
   return out;
 }
 
+/** `fetch` wraps the socket error in `cause`; UND_ERR_SOCKET is a close without an answer. */
+function isConnectionRefused(err: unknown): boolean {
+  const cause = err instanceof Error ? err.cause : null;
+  const code = cause instanceof Error && "code" in cause ? cause.code : null;
+  return (
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "UND_ERR_SOCKET"
+  );
+}
+
 /**
  * Direct HTTP GET probe with bounded timeout, bounded response size, optional
  * request headers (e.g. Bearer auth; never logged), and `Server` response
  * header capture. Strictly uses `GET` (never `HEAD` or `OPTIONS`).
+ * Failures resolve to `null`; `onRefused` runs first when the port refused,
+ * reset or closed the connection instead of answering.
  */
 export async function directHttpGet(
   host: string,
@@ -1202,6 +1215,7 @@ export async function directHttpGet(
   timeoutMs = 1800,
   headers?: Record<string, string>,
   signal?: AbortSignal,
+  onRefused?: () => void,
 ): Promise<HttpProbeResponse | null> {
   if (
     !Number.isInteger(port) ||
@@ -1278,7 +1292,8 @@ export async function directHttpGet(
       body,
       ...(serverHeader ? { server: serverHeader } : {}),
     };
-  } catch {
+  } catch (err) {
+    if (isConnectionRefused(err)) onRefused?.();
     return null;
   }
 }
