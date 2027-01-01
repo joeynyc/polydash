@@ -247,7 +247,7 @@ export function DiscreteVramBar({
       >
         {usedPct > 0.2 && (
           <div
-            className="h-full rounded-full transition-all duration-300"
+            className="h-full rounded-full"
             style={{
               width: `${usedPct}%`,
               backgroundColor: 'var(--mem-gpu)',
@@ -449,7 +449,7 @@ export function SegmentedMemoryBar({
       >
         {gpuPct > 0.2 && (
           <div
-            className="h-full transition-all duration-300"
+            className="h-full"
             style={{
               width: `${gpuPct}%`,
               backgroundColor: 'var(--mem-gpu)',
@@ -458,7 +458,7 @@ export function SegmentedMemoryBar({
         )}
         {cpuPct > 0.2 && (
           <div
-            className="h-full transition-all duration-300"
+            className="h-full"
             style={{
               width: `${cpuPct}%`,
               backgroundColor: 'var(--mem-cpu)',
@@ -468,7 +468,7 @@ export function SegmentedMemoryBar({
         )}
         {cachedPct > 0.2 && (
           <div
-            className="h-full transition-all duration-300"
+            className="h-full"
             style={{
               width: `${cachedPct}%`,
               backgroundColor: 'var(--mem-cached)',

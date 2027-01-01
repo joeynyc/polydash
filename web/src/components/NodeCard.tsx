@@ -293,7 +293,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 <div className="flex items-center gap-2">
                   <StatusDot
                     status={dotStatus}
-                    pulse={isFreshOnline || initializing}
+                    halo={isFreshOnline || initializing}
                   />
                   <Link
                     to={`/node/${encodeURIComponent(node.id)}`}
@@ -383,7 +383,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
                   <StatusDot
                     status={dotStatus}
-                    pulse={isFreshOnline || initializing}
+                    halo={isFreshOnline || initializing}
                     size="xs"
                   />
                   <Link
@@ -845,7 +845,7 @@ export function NodeCard({ node, kiosk = false }: NodeCardProps) {
           >
             {gpuState.pct !== null && gpuState.pct > 0 && (
               <div
-                className="h-full rounded-full transition-all duration-300"
+                className="h-full rounded-full"
                 style={{
                   width: `${gpuState.pct}%`,
                   minWidth: '3px',

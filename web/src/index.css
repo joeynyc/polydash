@@ -284,36 +284,8 @@
   background: var(--border-strong);
 }
 
-/* Subtle pulse for live online indicator */
-@keyframes pulse-live {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(1.35);
-  }
-}
-
-.animate-pulse-live {
-  animation: pulse-live 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-/* Data flow dash animation for RoCE topology */
-@keyframes roce-flow {
-  to {
-    stroke-dashoffset: -24;
-  }
-}
-
-.animate-roce-flow {
-  animation: roce-flow 1.4s linear infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-pulse-live,
-  .animate-roce-flow {
-    animation: none;
-  }
+/* Static ring marking a live status dot. Keep it static: a single endless
+   animation makes the browser redraw at full frame rate while idle. */
+.live-halo {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, currentColor 35%, transparent);
 }

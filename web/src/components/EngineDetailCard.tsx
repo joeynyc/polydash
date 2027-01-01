@@ -191,7 +191,7 @@ export function EngineDetailCard({
         <div className="flex flex-wrap items-center gap-1.5">
           <StatusDot
             status={isNodeOffline ? 'offline' : nodeStale ? 'degraded' : engine.status}
-            pulse={!isMuted && engine.status === 'online'}
+            halo={!isMuted && engine.status === 'online'}
           />
           <EngineBadge backend={engine.backend} version={engine.version} />
           <RoleBadge role={engine.role} tpSize={engine.tpSize} />

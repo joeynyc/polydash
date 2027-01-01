@@ -1227,7 +1227,7 @@ export function EfficiencyPage() {
                         <div className="flex items-center gap-1.5">
                           <StatusDot
                             status={row.status}
-                            pulse={row.online && row.status === 'online'}
+                            halo={row.online && row.status === 'online'}
                             size="xs"
                           />
                           {row.kind === 'group' ? (
@@ -1751,7 +1751,7 @@ export function WallMeterCard({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <StatusDot status={group.status} pulse={isOnline} size="sm" />
+            <StatusDot status={group.status} halo={isOnline} size="sm" />
             <span
               className="truncate text-xs font-semibold"
               style={{ color: 'var(--text-primary)' }}
@@ -1960,14 +1960,14 @@ export function WallMeterCard({
           {hasBreakdown && (
             <>
               <div
-                className="h-full transition-[width] duration-300"
+                className="h-full"
                 style={{
                   width: `${sensorPct}%`,
                   backgroundColor: 'var(--status-warning)',
                 }}
               />
               <div
-                className="h-full transition-[width] duration-300"
+                className="h-full"
                 style={{
                   width: `${overheadPct}%`,
                   backgroundColor: 'var(--status-violet)',
