@@ -32,6 +32,7 @@ import {
   redactNodeConfig,
   redactPowerMeterConfig,
 } from "./config.ts";
+import { createAssetsHandler, createSnapshotHandler } from "./contentEncoding.ts";
 import { createDemoCluster, type DemoClusterManager } from "./demoFixture.ts";
 import {
   createAgentApiRouter,
@@ -816,9 +817,10 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-app.get("/api/snapshot", (_req, res) => {
-  res.json(clusterManager.getLastSnapshot());
-});
+app.get(
+  "/api/snapshot",
+  createSnapshotHandler(() => clusterManager.getLastSnapshot()),
+);
 
 app.get("/api/energy", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -1074,6 +1076,7 @@ app.delete("/api/power-meters/:id", (req, res) => {
 // Serve built frontend SPA in production if web/dist exists
 const webDistDir = path.resolve(process.cwd(), "web", "dist");
 if (fs.existsSync(webDistDir)) {
+  app.use("/assets", createAssetsHandler(path.join(webDistDir, "assets")));
   app.use(express.static(webDistDir));
   app.get("/{*splat}", (req, res, next) => {
     if (req.path.startsWith("/api/") || req.path === "/ws") {
