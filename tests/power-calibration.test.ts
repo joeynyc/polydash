@@ -1770,7 +1770,7 @@ test("efficiency.ts, vendorFilter, DemoCluster, and WS v2: honest fit RMSE copy 
       cb?.();
     },
   };
-  broadcaster.addClient(fakeSocket, 2);
+  broadcaster.addClient(fakeSocket, 3);
   broadcaster.broadcastSnapshot(demoOffline);
   assert.equal(sentV2.length, 2);
 

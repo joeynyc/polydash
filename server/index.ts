@@ -97,6 +97,7 @@ const STARTED_AT = Date.now();
 
 const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
 const WS_MAX_BUFFERED_BYTES = 512 * 1024;
+const WS_ZLIB_CONCURRENCY = 2;
 const WS_HEARTBEAT_INTERVAL_MS = 30_000;
 const SHUTDOWN_DISPOSE_TIMEOUT_MS = 3_000;
 
@@ -1093,7 +1094,14 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({
   server,
   path: "/ws",
+  // Also caps the inflated size of compressed client frames.
   maxPayload: WS_MAX_PAYLOAD_BYTES,
+  perMessageDeflate: {
+    zlibDeflateOptions: { level: 1 },
+    clientNoContextTakeover: true,
+    // Leaves half of the default four-thread libuv pool free for file and DNS work.
+    concurrencyLimit: WS_ZLIB_CONCURRENCY,
+  },
   handleProtocols: (protocols) => {
     // P1-2: NEVER accept or echo auth subprotocols (`bearer.*` / `polydash.auth.*`)
     for (const proto of protocols) {
@@ -1179,7 +1187,9 @@ const wsBroadcaster = new WsSnapshotBroadcaster<WebSocket>({
   getFallbackSnapshot: () => clusterManager.getLastSnapshot(),
   maxBufferedBytes: WS_MAX_BUFFERED_BYTES,
   isClientAuthorized: isWsClientAuthorized,
-  onSendError: (err) => {
+  onSendError: (err, ws) => {
+    // A client leaving while its frame is being compressed is a normal disconnect.
+    if (ws.readyState !== WebSocket.OPEN) return;
     console.warn("[ws] Send failed:", err.message);
   },
   maxResyncsPerSec: WS_MAX_RESYNCS_PER_SEC,
@@ -1234,7 +1244,7 @@ wss.on("connection", (ws, req) => {
     }
   });
 
-  // Register client (protocol=2 opts into incremental histories; default protocol=1 stays legacy)
+  // Register client (protocol=3 opts into incremental updates; anything else gets legacy full frames)
   // and immediately send its initial snapshot frame.
   const protocol = parseWsProtocolVersion(req.url);
   wsBroadcaster.addClient(ws, protocol);

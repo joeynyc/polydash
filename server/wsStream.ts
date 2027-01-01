@@ -25,7 +25,7 @@ export interface WsClientSocket {
 export interface WsSnapshotBroadcasterOptions<
   TSocket extends WsClientSocket = WsClientSocket,
 > {
-  /** Provides a snapshot for legacy client connects or lazy initial v2 seeding before first broadcast. */
+  /** Provides a snapshot for legacy client connects or lazy initial stream seeding before first broadcast. */
   getFallbackSnapshot: () => ClusterSnapshot;
   /** Optional deterministic streamId override (defaults to a random UUID per stream lifetime). */
   streamId?: string;
@@ -59,7 +59,7 @@ export interface WsBroadcastStats {
   fullRecoveryDropped: number;
   legacyBytes: number;
   deltaBytes: number;
-  fullV2Bytes: number;
+  fullBytes: number;
 }
 
 interface InternalClientState {
@@ -68,22 +68,33 @@ interface InternalClientState {
   needsFullSnapshot: boolean;
   sendEpoch: number;
   lastFullSendEpoch: number;
+  /** Uncompressed size of a `snapshot_full` not yet handed to the OS; 0 when there is none. */
+  fullBytesInFlight: number;
   resyncWindowMs: number[];
 }
 
+interface SerializedFrame {
+  payload: string;
+  bytes: number;
+}
+
 /**
- * Manages legacy (protocol 1) and incremental history (protocol 2) WebSocket clients.
+ * Manages legacy (protocol 1) and incremental (protocol 3) WebSocket clients.
  *
  * Canonical stream invariant:
  * - Versioned clients share a single canonical `(streamId, canonicalSeq, canonicalSnapshot)`
  *   anchor updated only on `broadcastSnapshot()` (lazily seeded at `seq=1` from
- *   `getFallbackSnapshot()` if a v2 client connects before the first broadcast).
- * - Mid-tick v2 connections and resync requests receive `snapshot_full` for
+ *   `getFallbackSnapshot()` if one connects before the first broadcast).
+ * - Mid-tick connections and resync requests receive `snapshot_full` for
  *   `(canonicalSeq, canonicalSnapshot)` so the next broadcast delta (`baseSeq === canonicalSeq`)
  *   always matches the exact baseline delivered to the client.
- * - Slow-consumer backpressure drops or send failures mark the affected v2 client
- *   `needsFullSnapshot = true` so the next broadcast recovers it with `snapshot_full`
+ * - Slow-consumer backpressure drops or send failures mark the affected client
+ *   `needsFullSnapshot = true` so a later broadcast recovers it with `snapshot_full`
  *   instead of sending a delta whose `baseSeq` was skipped.
+ * - A client has at most one `snapshot_full` in flight, and that frame does not count
+ *   against its backlog limit. A full frame larger than the limit therefore cannot
+ *   cause a drop by itself, and a stalled client never buffers more than one full
+ *   frame, `maxBufferedBytes` of later frames, and the frame that crossed the limit.
  */
 export class WsSnapshotBroadcaster<
   TSocket extends WsClientSocket = WsClientSocket,
@@ -99,7 +110,7 @@ export class WsSnapshotBroadcaster<
   private readonly clients = new Map<TSocket, InternalClientState>();
   private canonicalSeq = 0;
   private canonicalSnapshot: ClusterSnapshot | null = null;
-  private cachedCanonicalFullV2: string | null = null;
+  private cachedCanonicalFull: SerializedFrame | null = null;
 
   constructor(options: WsSnapshotBroadcasterOptions<TSocket>) {
     this.getFallbackSnapshot = options.getFallbackSnapshot;
@@ -150,19 +161,23 @@ export class WsSnapshotBroadcaster<
     if (this.canonicalSnapshot === null) {
       this.canonicalSnapshot = this.getFallbackSnapshot();
       this.canonicalSeq = 1;
-      this.cachedCanonicalFullV2 = null;
+      this.cachedCanonicalFull = null;
     }
     return this.canonicalSnapshot;
   }
 
-  private getOrSerializeCanonicalFullV2(): string {
-    if (this.cachedCanonicalFullV2 === null) {
+  private getOrSerializeCanonicalFull(): SerializedFrame {
+    if (this.cachedCanonicalFull === null) {
       const snap = this.ensureCanonicalSeeded();
-      this.cachedCanonicalFullV2 = JSON.stringify(
+      const payload = JSON.stringify(
         createWsSnapshotFullMessage(this.streamId, this.canonicalSeq, snap),
       );
+      this.cachedCanonicalFull = {
+        payload,
+        bytes: Buffer.byteLength(payload, "utf8"),
+      };
     }
-    return this.cachedCanonicalFullV2;
+    return this.cachedCanonicalFull;
   }
 
   private trySendRaw(ws: TSocket, payload: string): boolean {
@@ -189,19 +204,24 @@ export class WsSnapshotBroadcaster<
     return !syncCallbackError;
   }
 
-  private trySendV2(
+  /** Sends a stream frame. `fullBytes` is the frame size for `snapshot_full` and 0 for a delta. */
+  private trySendStream(
     ws: TSocket,
     state: InternalClientState,
     payload: string,
     targetSeq: number,
-    isFull: boolean,
+    fullBytes: number,
   ): boolean {
+    const isFull = fullBytes > 0;
     if (ws.readyState !== WS_OPEN_READY_STATE) {
       state.needsFullSnapshot = true;
       state.syncedSeq = null;
       return false;
     }
-    if (ws.bufferedAmount >= this.maxBufferedBytes) {
+    if (
+      (isFull && state.fullBytesInFlight > 0) ||
+      ws.bufferedAmount >= this.maxBufferedBytes + state.fullBytesInFlight
+    ) {
       // Slow consumer: drop frame and force full recovery on next broadcast once drained
       state.needsFullSnapshot = true;
       state.syncedSeq = null;
@@ -214,10 +234,12 @@ export class WsSnapshotBroadcaster<
     if (isFull) {
       state.needsFullSnapshot = false;
       state.lastFullSendEpoch = epoch;
+      state.fullBytesInFlight = fullBytes;
     }
 
     try {
       ws.send(payload, (err) => {
+        if (isFull) state.fullBytesInFlight = 0;
         if (err) {
           syncCallbackError = true;
           if (state.lastFullSendEpoch <= epoch) {
@@ -228,6 +250,7 @@ export class WsSnapshotBroadcaster<
         }
       });
     } catch (err) {
+      if (isFull) state.fullBytesInFlight = 0;
       state.needsFullSnapshot = true;
       state.syncedSeq = null;
       this.onSendError?.(
@@ -250,6 +273,7 @@ export class WsSnapshotBroadcaster<
       needsFullSnapshot: protocol === WS_INCREMENTAL_PROTOCOL_VERSION,
       sendEpoch: 0,
       lastFullSendEpoch: 0,
+      fullBytesInFlight: 0,
       resyncWindowMs: [],
     };
     this.clients.set(ws, state);
@@ -260,9 +284,14 @@ export class WsSnapshotBroadcaster<
     }
 
     if (protocol === WS_INCREMENTAL_PROTOCOL_VERSION) {
-      this.ensureCanonicalSeeded();
-      const payload = this.getOrSerializeCanonicalFullV2();
-      return this.trySendV2(ws, state, payload, this.canonicalSeq, true);
+      const full = this.getOrSerializeCanonicalFull();
+      return this.trySendStream(
+        ws,
+        state,
+        full.payload,
+        this.canonicalSeq,
+        full.bytes,
+      );
     }
 
     const initial: WsMessage = {
@@ -277,15 +306,16 @@ export class WsSnapshotBroadcaster<
   }
 
   /**
-   * Handles an in-band v2 resync request by sending `snapshot_full` for the current
+   * Handles an in-band resync request by sending `snapshot_full` for the current
    * canonical stream state (subject to authorization, backpressure, and optional rate cap).
+   * Ignored while a full frame is still in flight, because that frame is the recovery.
    */
   handleResync(ws: TSocket, _msg?: WsResyncRequestMessage): boolean {
     const state = this.clients.get(ws);
     if (!state || state.protocol !== WS_INCREMENTAL_PROTOCOL_VERSION) {
       return false;
     }
-    if (!this.isAuthorized(ws)) {
+    if (!this.isAuthorized(ws) || state.fullBytesInFlight > 0) {
       return false;
     }
 
@@ -307,16 +337,21 @@ export class WsSnapshotBroadcaster<
       state.resyncWindowMs.push(now);
     }
 
-    this.ensureCanonicalSeeded();
+    const full = this.getOrSerializeCanonicalFull();
     state.needsFullSnapshot = true;
     state.syncedSeq = null;
-    const payload = this.getOrSerializeCanonicalFullV2();
-    return this.trySendV2(ws, state, payload, this.canonicalSeq, true);
+    return this.trySendStream(
+      ws,
+      state,
+      full.payload,
+      this.canonicalSeq,
+      full.bytes,
+    );
   }
 
   /**
    * Advances the canonical stream state to `snapshot` and broadcasts O(1)-serialized
-   * legacy full snapshots, v2 incremental deltas, and v2 recovery full snapshots.
+   * legacy full snapshots, incremental deltas, and recovery full snapshots.
    */
   broadcastSnapshot(snapshot: ClusterSnapshot): WsBroadcastStats {
     const prevSnapshot = this.canonicalSnapshot;
@@ -325,7 +360,7 @@ export class WsSnapshotBroadcaster<
 
     this.canonicalSeq = nextSeq;
     this.canonicalSnapshot = snapshot;
-    this.cachedCanonicalFullV2 = null;
+    this.cachedCanonicalFull = null;
 
     let legacySent = 0;
     let legacyDropped = 0;
@@ -336,7 +371,7 @@ export class WsSnapshotBroadcaster<
 
     let legacyPayload: string | null = null;
     let deltaPayload: string | null = null;
-    let fullV2Payload: string | null = null;
+    let full: SerializedFrame | null = null;
 
     if (this.clients.size > 0) {
       for (const [ws, state] of this.clients.entries()) {
@@ -376,16 +411,16 @@ export class WsSnapshotBroadcaster<
               ),
             );
           }
-          if (this.trySendV2(ws, state, deltaPayload, nextSeq, false)) {
+          if (this.trySendStream(ws, state, deltaPayload, nextSeq, 0)) {
             deltaSent += 1;
           } else {
             deltaDropped += 1;
           }
         } else {
-          if (fullV2Payload === null) {
-            fullV2Payload = this.getOrSerializeCanonicalFullV2();
-          }
-          if (this.trySendV2(ws, state, fullV2Payload, nextSeq, true)) {
+          full ??= this.getOrSerializeCanonicalFull();
+          if (
+            this.trySendStream(ws, state, full.payload, nextSeq, full.bytes)
+          ) {
             fullRecoverySent += 1;
           } else {
             fullRecoveryDropped += 1;
@@ -408,13 +443,12 @@ export class WsSnapshotBroadcaster<
         legacyPayload !== null ? Buffer.byteLength(legacyPayload, "utf8") : 0,
       deltaBytes:
         deltaPayload !== null ? Buffer.byteLength(deltaPayload, "utf8") : 0,
-      fullV2Bytes:
-        fullV2Payload !== null ? Buffer.byteLength(fullV2Payload, "utf8") : 0,
+      fullBytes: full?.bytes ?? 0,
     };
   }
 
   /**
-   * Broadcasts an incremental activity event to all authorized clients (unchanged across v1/v2).
+   * Broadcasts an incremental activity event to all authorized clients (same frame for every protocol).
    * Dropping an activity frame under backpressure does not invalidate snapshot history baselines.
    */
   broadcastActivity(event: ActivityEvent): { sent: number; dropped: number } {

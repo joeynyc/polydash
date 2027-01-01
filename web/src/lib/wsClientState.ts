@@ -17,6 +17,8 @@ import {
 
 export const DEFAULT_POLL_INTERVAL_MS = 2500;
 export const DEFAULT_RESYNC_THROTTLE_MS = 1500;
+/** A large first snapshot can take this long to arrive on a slow link; HTTP polling covers the wait. */
+export const WS_FIRST_SNAPSHOT_TIMEOUT_MS = 60_000;
 const MAX_ACTIVITY_EVENTS = 120;
 
 export interface WsLocationLike {
@@ -30,8 +32,9 @@ export interface BuildWsUrlOptions {
 }
 
 /**
- * Builds the WebSocket endpoint URL, opting into incremental history protocol v2
- * by default via `?protocol=2` alongside any single-use read-auth `ticket`.
+ * Builds the WebSocket endpoint URL, opting into incremental protocol v3 by default
+ * via `?protocol=3` alongside any single-use read-auth `ticket`. Servers that do not
+ * know v3 answer with legacy full snapshots, which `applyWsLegacySnapshot` accepts.
  */
 export function buildClusterWsUrl(
   location: WsLocationLike,
@@ -76,7 +79,7 @@ export interface ClusterStreamState {
   /** Latest known server poll interval in ms. */
   pollIntervalMs: number;
   /**
-   * Canonical WS v2 stream anchor. Strictly separated from HTTP snapshots,
+   * Canonical WS stream anchor. Strictly separated from HTTP snapshots,
    * activity-event mutations, and client-side vendor filtering so deltas always
    * apply against the exact server-anchored base snapshot.
    */
@@ -161,6 +164,26 @@ export function resetWsConnectionState(
     awaitingResync: false,
     lastResyncSentAt: 0,
   };
+}
+
+/**
+ * True when an open socket has gone too long without an accepted snapshot and should be
+ * recycled. Browsers do not report partly received frames, so a socket still waiting for
+ * its first snapshot gets longer: recycling it would restart the same download.
+ */
+export function isWsSnapshotStalled(
+  state: ClusterStreamState,
+  openedAt: number,
+  nowMs: number,
+): boolean {
+  const thresholdMs = Math.max(10_000, state.pollIntervalMs * 3.5);
+  if (state.lastWsSnapshotAt > 0) {
+    return nowMs - state.lastWsSnapshotAt > thresholdMs;
+  }
+  return (
+    openedAt > 0 &&
+    nowMs - openedAt > Math.max(thresholdMs, WS_FIRST_SNAPSHOT_TIMEOUT_MS)
+  );
 }
 
 function rejectedTransition(
@@ -357,7 +380,7 @@ export function applyWsLegacySnapshot(
 }
 
 /**
- * Applies a validated v2 `snapshot_full` frame.
+ * Applies a validated `snapshot_full` frame.
  * Handles initial sync, recovery after resync, server restart (`streamId` change),
  * and HTTP-ahead-of-WS separation without advancing freshness on stale/duplicate frames.
  */
@@ -471,7 +494,7 @@ export function applyWsSnapshotFull(
 }
 
 /**
- * Applies a v2 `snapshot_delta` frame strictly onto `state.wsStream.snapshot`.
+ * Applies a `snapshot_delta` frame strictly onto `state.wsStream.snapshot`.
  * Validates streamId, seq/baseSeq continuity, and structural reconstruction.
  * Rejected frames NEVER advance freshness and trigger throttled in-band resync
  * whenever the stream cannot continue from its current base.

@@ -25,6 +25,7 @@ import {
   applyWsMessage,
   buildClusterWsUrl,
   createInitialClusterStreamState,
+  isWsSnapshotStalled,
   resetWsConnectionState,
   type ClusterStreamState,
   type ClusterStreamTransition,
@@ -719,14 +720,7 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const lastWsProgressAt =
-        streamState.lastWsSnapshotAt > 0
-          ? streamState.lastWsSnapshotAt
-          : wsOpenedAtRef.current;
-      const wsSnapshotStalled =
-        lastWsProgressAt > 0 && now - lastWsProgressAt > thresholdMs;
-
-      if (wsSnapshotStalled) {
+      if (isWsSnapshotStalled(streamState, wsOpenedAtRef.current, now)) {
         // Socket is open (even if pings/activity/rejected frames arrived) but accepted
         // snapshot progress stalled past threshold: trigger HTTP fallback + recycle WS.
         void fetchSnapshotHttp();

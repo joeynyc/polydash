@@ -4,6 +4,12 @@ All notable changes to `polydash` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **WebSocket v3 Incremental Stream (`/ws?protocol=3`):** Each tick now sends a compressed patch of only the values that changed, instead of every node, token row, and activity entry, and a large first snapshot no longer makes a slow connection restart the download. `protocol=2` is retired: tabs left open across the upgrade receive full snapshots until they are reloaded.
+
 ## [0.1.0] - 2027-01-01
 
 Initial **early-beta community preview** of **`polydash`** (`Copyright (c) 2026 Devocracy srl`, MIT License). Provided **"as is"** without warranty and not yet intended for production use; shared early to gather feedback and community contributions.
