@@ -1087,7 +1087,6 @@ test("DgxCollector, MacCollector, and LuceboxCollector derive collectorSource fr
         `{ sec = ${Math.floor(Date.now() / 1000) - 3600}, usec = 0 }`,
         "===PS===",
         "===PCPU===",
-        "===TOPCPU===",
       ].join("\n"),
       stderr: "",
       code: 0,

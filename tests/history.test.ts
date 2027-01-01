@@ -900,7 +900,6 @@ test('MacCollector prefers mactop soc_metrics.total_power for systemPowerW & pac
         '{ sec = 1700000000, usec = 0 }',
         '===PS===',
         '===PCPU===',
-        '===TOPCPU===',
       ].join('\n'),
       stderr: '',
       exitCode: 0,

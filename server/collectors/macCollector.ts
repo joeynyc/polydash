@@ -58,15 +58,12 @@ echo "===PS==="
 ps -axo pid=,rss=,comm= -m 2>/dev/null | head -n 10 || true
 echo "===PCPU==="
 ps -axo pcpu= 2>/dev/null || true
-echo "===TOPCPU==="
-if ! command -v mactop >/dev/null 2>&1; then
-  top -l 2 -n 0 -s 0 2>/dev/null | awk '/CPU usage:/ {line=$0} END {print line}' || true
-fi
 `;
 
 /**
  * Isolated mactop invocation with a bounded remote timeout even when GNU
  * timeout/gtimeout is absent on macOS (falls back to perl alarm or shell watchdog).
+ * Without mactop installed, samples host CPU % over one second with iostat instead.
  */
 const MACTOP_SCRIPT = `
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
@@ -88,6 +85,9 @@ if command -v mactop >/dev/null 2>&1; then
     wait "$wpid" 2>/dev/null || true
     exit "$rc"
   fi
+else
+  echo "===HOSTCPU==="
+  iostat -n 0 -c 2 -w 1 2>/dev/null || true
 fi
 `;
 
@@ -1249,39 +1249,23 @@ function parsePsCpuPct(raw: string, cpuCores: number | null): number | null {
       count += 1;
     }
   }
-  if (count === 0) return null;
-  const cores = cpuCores && cpuCores > 0 ? cpuCores : 1;
-  return round1(Math.max(0, Math.min(100, sum / cores)));
+  // Without a core count the sum of per-process percentages is not a host percentage.
+  if (count === 0 || !cpuCores || cpuCores <= 0) return null;
+  return round1(Math.max(0, Math.min(100, sum / cpuCores)));
 }
 
 /**
- * Parse macOS `top -l 2 -n 0 -s 0` CPU usage line, e.g.:
- *   "CPU usage: 1.81% user, 9.9% sys, 89.9% idle"
+ * Parse the second row of macOS `iostat -n 0 -c 2 -w 1` (`us sy id` come first).
+ * The first row is the average since boot, so it is never used as a live value.
  */
-export function parseTopCpuPct(raw: string): number | null {
-  const lines = raw
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.includes("CPU usage:"));
-  const line = lines[lines.length - 1];
-  if (!line) return null;
-  const idleMatch = /([0-9]+(?:\.[0-9]+)?)%\s+idle/i.exec(line);
-  if (idleMatch) {
-    const idle = Number(idleMatch[1]);
-    if (Number.isFinite(idle)) {
-      return round1(Math.max(0, Math.min(100, 100 - idle)));
-    }
-  }
-  const userMatch = /([0-9]+(?:\.[0-9]+)?)%\s+user/i.exec(line);
-  const sysMatch = /([0-9]+(?:\.[0-9]+)?)%\s+sys/i.exec(line);
-  if (userMatch || sysMatch) {
-    const user = userMatch ? Number(userMatch[1]) : 0;
-    const sys = sysMatch ? Number(sysMatch[1]) : 0;
-    if (Number.isFinite(user) && Number.isFinite(sys)) {
-      return round1(Math.max(0, Math.min(100, user + sys)));
-    }
-  }
-  return null;
+export function parseIostatCpuPct(raw: string): number | null {
+  const row = raw.split("\n").filter((l) => /^\s*\d/.test(l))[1] ?? "";
+  const m = /^\s*(\d+)\s+(\d+)\s+(\d+)(?:\s|$)/.exec(row);
+  if (!m) return null;
+  const idle = Number(m[3]);
+  // Rounded shares add up to ~100; iostat prints "0 0 0" when no ticks elapsed.
+  const total = Number(m[1]) + Number(m[2]) + idle;
+  return total >= 99 && total <= 101 ? Math.max(0, 100 - idle) : null;
 }
 
 /**
@@ -1370,6 +1354,7 @@ export class MacCollector implements NodeCollector {
   private slowLastSuccessAt = 0;
   private consecutiveSlowFailures = 0;
   private lastGoodMactop: { sample: MactopSample; ts: number } | null = null;
+  private lastHostCpu: { pct: number; ts: number } | null = null;
   private lastGoodPorts: ListeningPort[] = [];
   private lastGoodPortsTs = 0;
   private consecutiveMactopFailures = 0;
@@ -1439,6 +1424,7 @@ export class MacCollector implements NodeCollector {
       this.slowLastSuccessAt = 0;
       this.consecutiveSlowFailures = 0;
       this.lastGoodMactop = null;
+      this.lastHostCpu = null;
       this.lastGoodPorts = [];
       this.lastGoodPortsTs = 0;
       this.consecutiveMactopFailures = 0;
@@ -1581,6 +1567,10 @@ export class MacCollector implements NodeCollector {
           this.consecutiveMactopFailures = 0;
         } else {
           this.consecutiveMactopFailures += 1;
+          const pct = parseIostatCpuPct(
+            splitSections(res.stdout).get("HOSTCPU") ?? "",
+          );
+          if (pct !== null) this.lastHostCpu = { pct, ts: Date.now() };
         }
       })
       .catch((err) => {
@@ -1826,10 +1816,14 @@ export class MacCollector implements NodeCollector {
         sections.get("PCPU") ?? "",
         staticInfo.cpuCores,
       );
-      const topCpuPct = parseTopCpuPct(sections.get("TOPCPU") ?? "");
-      const fallbackCpuPct = topCpuPct ?? psCpuPct;
+      const hostCpuPct =
+        this.lastHostCpu &&
+        evalNow - this.lastHostCpu.ts <= MACTOP_LIVE_PREFER_AGE_MS
+          ? this.lastHostCpu.pct
+          : null;
+      const fallbackCpuPct = hostCpuPct ?? psCpuPct;
 
-      // Core metrics (prefer live ioreg/vm_stat/top/ps when mactop is stale — M1)
+      // Core metrics (prefer live ioreg/vm_stat/iostat/ps when mactop is stale — M1)
       const gpu = this.buildGpuMetrics(
         effectiveMactop,
         ioaccel,
@@ -2609,7 +2603,7 @@ export class MacCollector implements NodeCollector {
   ): CpuMetrics | null {
     const soc = mactop?.soc_metrics;
     const sysInfo = mactop?.system_info;
-    // Prefer live `top`/`ps` CPU% whenever mactop is stale or unavailable (M1)
+    // Prefer live `iostat`/`ps` CPU% whenever mactop is stale or unavailable (M1)
     const utilPct = preferLiveFallback
       ? (fallbackCpuPct ?? finiteOrNull(mactop?.cpu_usage))
       : (finiteOrNull(mactop?.cpu_usage) ?? fallbackCpuPct);
