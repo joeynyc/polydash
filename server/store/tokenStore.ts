@@ -8538,12 +8538,15 @@ export class TokenStore {
   }
 
   getRows(): TokenTotalRow[] {
-    return Array.from(this.rows.values())
-      .map((r) => ({ ...r }))
-      .sort(
-        (a, b) =>
-          b.outputTokens + b.promptTokens - (a.outputTokens + a.promptTokens),
-      );
+    return this.peekRows().map((r) => ({ ...r }));
+  }
+
+  /** `getRows()` without copies. Live rows: callers must neither mutate nor retain them. */
+  peekRows(): readonly TokenTotalRow[] {
+    return Array.from(this.rows.values()).sort(
+      (a, b) =>
+        b.outputTokens + b.promptTokens - (a.outputTokens + a.promptTokens),
+    );
   }
 
   getArchivedTotals(): ArchivedTokenTotals {
@@ -8556,6 +8559,19 @@ export class TokenStore {
   }
 
   getSummary(): TokenSummary {
+    const summary = this.peekSummary();
+    return {
+      ...summary,
+      dailyHistory: summary.dailyHistory.map((b) => ({
+        ...b,
+        ...(b.models ? { models: b.models.map((m) => ({ ...m })) } : {}),
+        ...(b.overflow ? { overflow: { ...b.overflow } } : {}),
+      })),
+    };
+  }
+
+  /** `getSummary()` with live `dailyHistory` buckets: callers must neither mutate nor retain them. */
+  peekSummary(): TokenSummary & { dailyHistory: DailyTokenBucket[] } {
     let promptTokens = this.archivedTotals.promptTokens;
     let uncachedPromptTokens = this.archivedTotals.uncachedPromptTokens;
     let cachedTokens = this.archivedTotals.cachedTokens;
@@ -8579,15 +8595,9 @@ export class TokenStore {
       uncachedPromptTokens -= deferredC;
     }
 
-    const dailyHistory: DailyTokenBucket[] = Array.from(
-      this.dailyBuckets.values(),
-    )
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map((b) => ({
-        ...b,
-        ...(b.models ? { models: b.models.map((m) => ({ ...m })) } : {}),
-        ...(b.overflow ? { overflow: { ...b.overflow } } : {}),
-      }));
+    const dailyHistory = Array.from(this.dailyBuckets.values()).sort((a, b) =>
+      a.date.localeCompare(b.date),
+    );
 
     let firstRowTs: number | null = null;
     for (const row of this.rows.values()) {

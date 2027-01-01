@@ -328,7 +328,7 @@ test('ClusterManager seeds all-time fleet peaks from sanitized history on startu
       assert.equal(startupSummary.peakFleetPrefillTps, 7_500.0);
       assert.equal(startupSummary.peakFleetDecodeAt, tClean);
 
-      // 2. Live assembleSnapshot guards per-engine spikes and updates fleet peak when a clean higher peak occurs
+      // 2. Live observeNodes guards per-engine spikes and updates fleet peak when a clean higher peak occurs
       const makeOnlineNode = (
         id: string,
         name: string,
@@ -434,12 +434,12 @@ test('ClusterManager seeds all-time fleet peaks from sanitized history on startu
 
       const assemble = (
         manager as unknown as {
-          assembleSnapshot: (nodes: NodeSnapshot[], isBroadcast?: boolean) => {
+          observeNodes: (nodes: NodeSnapshot[], isBroadcast?: boolean) => () => {
             summary: { totalDecodeTps: number; totalPrefillTps: number };
             tokenSummary?: { peakFleetDecodeTps?: number | null; peakFleetPrefillTps?: number | null };
           };
         }
-      ).assembleSnapshot.bind(manager);
+      ).observeNodes.bind(manager);
 
       // dgx4 has a bogus 9,999 decode & 66,000 prefill spike; dgx1 has valid 1,100 decode & 12,000 prefill
       const snap = assemble(
@@ -448,7 +448,7 @@ test('ClusterManager seeds all-time fleet peaks from sanitized history on startu
           makeOnlineNode('dgx4', 'DGX 4', 9_999.0, 66_000.0),
         ],
         true,
-      );
+      )();
       assert.equal(snap.summary.totalDecodeTps, 1_100.0, 'bogus 9,999 engine decode must be excluded');
       assert.equal(snap.summary.totalPrefillTps, 12_000.0, 'bogus 66,000 engine prefill must be excluded');
       assert.equal(snap.tokenSummary?.peakFleetDecodeTps, 1_100.0, 'clean live fleet peak updates tokenSummary');
@@ -647,11 +647,11 @@ test('ClusterManager records Apple Silicon HistoryPoint.systemPowerW distinct fr
     try {
       const assemble = (
         manager as unknown as {
-          assembleSnapshot: (nodes: NodeSnapshot[], isBroadcast?: boolean) => {
+          observeNodes: (nodes: NodeSnapshot[], isBroadcast?: boolean) => () => {
             summary: { totalPowerW: number | null };
           };
         }
-      ).assembleSnapshot.bind(manager);
+      ).observeNodes.bind(manager);
 
       const snap = assemble(
         [
@@ -768,7 +768,7 @@ test('ClusterManager records Apple Silicon HistoryPoint.systemPowerW distinct fr
           ),
         ],
         true,
-      );
+      )();
 
       // Fleet power sums Apple total system power + NVIDIA GPU power
       assert.equal(snap.summary.totalPowerW, 379.0); // 168.06 + 112.5 + 98.4 = 378.96 -> 379.0

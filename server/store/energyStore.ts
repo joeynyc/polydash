@@ -266,6 +266,99 @@ function makeNodeSliceKey(nodeId: string, vendor: EnergyVendorTag): string {
   return `${nodeId}::${vendor}`;
 }
 
+interface PendingSpanGroup<T> {
+  spans: T[];
+  minEndMs: number;
+}
+
+/**
+ * Pending alignment spans grouped by producing entity (meter, node or token head) and indexed
+ * by covered node, so a registration visits only the groups that can touch it.
+ */
+class PendingSpanIndex<
+  T extends { id: number; startMs: number; endMs: number },
+> {
+  private groups = new Map<string, PendingSpanGroup<T>>();
+  private groupsByNode = new Map<string, Set<PendingSpanGroup<T>>>();
+
+  add(entityKey: string, nodeIds: readonly string[], span: T): void {
+    let group = this.groups.get(entityKey);
+    if (!group) {
+      group = { spans: [], minEndMs: Infinity };
+      this.groups.set(entityKey, group);
+    }
+    group.spans.push(span);
+    group.minEndMs = Math.min(group.minEndMs, span.endMs);
+    for (const nodeId of nodeIds) {
+      let nodeGroups = this.groupsByNode.get(nodeId);
+      if (!nodeGroups) {
+        nodeGroups = new Set();
+        this.groupsByNode.set(nodeId, nodeGroups);
+      }
+      nodeGroups.add(group);
+    }
+  }
+
+  /** Spans overlapping `[startMs, endMs)` from every group touching `nodeIds`, in registration order. */
+  overlapping(nodeIds: readonly string[], startMs: number, endMs: number): T[] {
+    const visited = new Set<PendingSpanGroup<T>>();
+    const out: T[] = [];
+    for (const nodeId of nodeIds) {
+      for (const group of this.groupsByNode.get(nodeId) ?? []) {
+        if (visited.has(group)) continue;
+        visited.add(group);
+        for (const s of group.spans) {
+          if (s.endMs > startMs && s.startMs < endMs) out.push(s);
+        }
+      }
+    }
+    return out.sort((a, b) => a.id - b.id);
+  }
+
+  /** Spans the next `prune(cutoff)` drops, by TTL or per-entity cap. */
+  expiring(cutoff: number): T[] {
+    const out: T[] = [];
+    for (const { spans, minEndMs } of this.groups.values()) {
+      const overflow = spans.length - MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY;
+      if (minEndMs > cutoff && overflow <= 0) continue;
+      for (let i = 0; i < spans.length; i++) {
+        if (i < overflow || spans[i].endMs <= cutoff) out.push(spans[i]);
+      }
+    }
+    return out;
+  }
+
+  prune(cutoff: number): void {
+    for (const [entityKey, group] of this.groups) {
+      if (
+        group.minEndMs > cutoff &&
+        group.spans.length <= MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY
+      ) {
+        continue;
+      }
+      group.spans = group.spans
+        .filter((s) => s.endMs > cutoff)
+        .slice(-MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY);
+      group.minEndMs = Infinity;
+      for (const s of group.spans) {
+        group.minEndMs = Math.min(group.minEndMs, s.endMs);
+      }
+      if (group.spans.length > 0) continue;
+      this.groups.delete(entityKey);
+      for (const [nodeId, nodeGroups] of this.groupsByNode) {
+        if (nodeGroups.delete(group) && nodeGroups.size === 0) {
+          this.groupsByNode.delete(nodeId);
+        }
+      }
+    }
+  }
+
+  clear(): void {
+    this.groups.clear();
+    this.groupsByNode.clear();
+  }
+}
+
 function intersectTwoIntervalLists(
   a: readonly TimeInterval[],
   b: readonly TimeInterval[],
@@ -899,8 +992,8 @@ export class EnergyStore {
   private nodeCreditedCoveredSpans = new Map<string, TimeInterval[]>();
   private pendingSensorSegments = new Map<string, PendingSensorSegment[]>();
   private meterCoveredNodeIds = new Map<string, string[]>();
-  private pendingEnergySpans: PendingEnergySpan[] = [];
-  private pendingTokenSpans: PendingTokenSpan[] = [];
+  private pendingEnergySpans = new PendingSpanIndex<PendingEnergySpan>();
+  private pendingTokenSpans = new PendingSpanIndex<PendingTokenSpan>();
   private pruningAlignmentSpans = false;
   private spanSeq = 0;
 
@@ -1298,37 +1391,15 @@ export class EnergyStore {
       const cutoff = refTs - retentionMs;
 
       // Identify token spans about to expire by TTL or per-node cap
-      const tokenCountsByNode = new Map<string, number>();
-      for (const s of this.pendingTokenSpans) {
-        tokenCountsByNode.set(
-          s.headNodeId,
-          (tokenCountsByNode.get(s.headNodeId) ?? 0) + 1,
-        );
-      }
-
       const nodesNeedingPlateauFlush = new Set<string>();
-      const excessSeenByNode = new Map<string, number>();
-      for (const s of this.pendingTokenSpans) {
-        const totalForNode = tokenCountsByNode.get(s.headNodeId) ?? 0;
-        const overflow = Math.max(
-          0,
-          totalForNode - MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY,
+      for (const s of this.pendingTokenSpans.expiring(cutoff)) {
+        const { uncovered } = partitionIntervalByExclusions(
+          { startMs: s.startMs, endMs: s.endMs },
+          s.alignedSpans,
         );
-        const seen = excessSeenByNode.get(s.headNodeId) ?? 0;
-        const expiringByCap = seen < overflow;
-        if (expiringByCap) {
-          excessSeenByNode.set(s.headNodeId, seen + 1);
-        }
-        const expiringByTtl = s.endMs <= cutoff;
-        if (expiringByTtl || expiringByCap) {
-          const { uncovered } = partitionIntervalByExclusions(
-            { startMs: s.startMs, endMs: s.endMs },
-            s.alignedSpans,
-          );
-          if (uncovered.length > 0) {
-            for (const memberId of s.requiredMemberIds) {
-              nodesNeedingPlateauFlush.add(memberId);
-            }
+        if (uncovered.length > 0) {
+          for (const memberId of s.requiredMemberIds) {
+            nodesNeedingPlateauFlush.add(memberId);
           }
         }
       }
@@ -1345,40 +1416,8 @@ export class EnergyStore {
         }
       }
 
-      // Prune pendingEnergySpans by TTL and per-entity cap
-      const keptEnergyTtl = this.pendingEnergySpans.filter(
-        (s) => s.endMs > cutoff,
-      );
-      const energyCountByEntity = new Map<string, number>();
-      const prunedEnergy: PendingEnergySpan[] = [];
-      for (let i = keptEnergyTtl.length - 1; i >= 0; i--) {
-        const s = keptEnergyTtl[i];
-        const key = `${s.kind}:${s.entityId}`;
-        const count = energyCountByEntity.get(key) ?? 0;
-        if (count < MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY) {
-          energyCountByEntity.set(key, count + 1);
-          prunedEnergy.push(s);
-        }
-      }
-      prunedEnergy.reverse();
-      this.pendingEnergySpans = prunedEnergy;
-
-      // Prune pendingTokenSpans by TTL and per-node cap
-      const keptTokensTtl = this.pendingTokenSpans.filter(
-        (s) => s.endMs > cutoff,
-      );
-      const keptCountByNode = new Map<string, number>();
-      const prunedTokens: PendingTokenSpan[] = [];
-      for (let i = keptTokensTtl.length - 1; i >= 0; i--) {
-        const s = keptTokensTtl[i];
-        const count = keptCountByNode.get(s.headNodeId) ?? 0;
-        if (count < MAX_PENDING_ALIGNMENT_SPANS_PER_ENTITY) {
-          keptCountByNode.set(s.headNodeId, count + 1);
-          prunedTokens.push(s);
-        }
-      }
-      prunedTokens.reverse();
-      this.pendingTokenSpans = prunedTokens;
+      this.pendingEnergySpans.prune(cutoff);
+      this.pendingTokenSpans.prune(cutoff);
     } finally {
       this.pruningAlignmentSpans = false;
     }
@@ -1388,12 +1427,19 @@ export class EnergyStore {
     span: Omit<PendingEnergySpan, "id" | "alignedSpans">,
   ): void {
     if (span.endMs <= span.startMs || span.coveredNodeIds.length === 0) return;
-    this.pendingEnergySpans.push({
-      ...span,
-      id: ++this.spanSeq,
-      alignedSpans: [],
-    });
-    this.reconcileEnergyAndTokenSpans();
+    this.pendingEnergySpans.add(
+      `${span.kind}:${span.entityId}`,
+      span.coveredNodeIds,
+      { ...span, id: ++this.spanSeq, alignedSpans: [] },
+    );
+    // Every earlier pair is already reconciled, so only token spans this one overlaps can change.
+    this.reconcileTokenSpans(
+      this.pendingTokenSpans.overlapping(
+        span.coveredNodeIds,
+        span.startMs,
+        span.endMs,
+      ),
+    );
     this.pruneAlignmentSpans(span.endMs);
   }
 
@@ -1411,7 +1457,7 @@ export class EnergyStore {
     if (span.endMs <= span.startMs || span.requiredMemberIds.length === 0) {
       return;
     }
-    this.pendingTokenSpans.push({
+    const tokenSpan: PendingTokenSpan = {
       ...span,
       id: ++this.spanSeq,
       creditedOutputFloat: 0,
@@ -1419,8 +1465,13 @@ export class EnergyStore {
       creditedPromptFloat: 0,
       creditedPromptInt: 0,
       alignedSpans: [],
-    });
-    this.reconcileEnergyAndTokenSpans();
+    };
+    this.pendingTokenSpans.add(
+      span.headNodeId,
+      span.requiredMemberIds,
+      tokenSpan,
+    );
+    this.reconcileTokenSpans([tokenSpan]);
     this.pruneAlignmentSpans(span.endMs);
   }
 
@@ -1475,15 +1526,8 @@ export class EnergyStore {
     this.markDirty();
   }
 
-  private reconcileEnergyAndTokenSpans(): void {
-    if (
-      this.pendingTokenSpans.length === 0 ||
-      this.pendingEnergySpans.length === 0
-    ) {
-      return;
-    }
-
-    for (const tSpan of this.pendingTokenSpans) {
+  private reconcileTokenSpans(tokenSpans: readonly PendingTokenSpan[]): void {
+    for (const tSpan of tokenSpans) {
       const totalTokenDur = tSpan.endMs - tSpan.startMs;
       if (totalTokenDur <= 0) continue;
 
@@ -1501,10 +1545,11 @@ export class EnergyStore {
           memberSpans.set(memberId, []);
         }
 
-        for (const eSpan of this.pendingEnergySpans) {
-          if (eSpan.endMs <= sub.startMs || eSpan.startMs >= sub.endMs) {
-            continue;
-          }
+        for (const eSpan of this.pendingEnergySpans.overlapping(
+          tSpan.requiredMemberIds,
+          sub.startMs,
+          sub.endMs,
+        )) {
           const clippedStart = Math.max(sub.startMs, eSpan.startMs);
           const clippedEnd = Math.min(sub.endMs, eSpan.endMs);
           if (clippedEnd <= clippedStart) continue;
@@ -2924,11 +2969,10 @@ export class EnergyStore {
     }
     const allNodeIds = Array.from(this.pendingSensorSegments.keys());
     this.flushPendingSensorForNodes(allNodeIds);
-    this.reconcileEnergyAndTokenSpans();
     this.meterBaselines.clear();
     this.nodeBaselines.clear();
-    this.pendingEnergySpans = [];
-    this.pendingTokenSpans = [];
+    this.pendingEnergySpans.clear();
+    this.pendingTokenSpans.clear();
   }
 
   seedSyntheticBuckets(

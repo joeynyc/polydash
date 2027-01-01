@@ -1002,6 +1002,11 @@ export class ConfigStore {
   private loadIssues: string[] = [];
   private inMemoryOnly = false;
 
+  private orderedNodes: {
+    source: NodeConfig[];
+    nodes: readonly NodeConfig[];
+  } | null = null;
+
   constructor(inMemoryConfigOrOptions?: AppConfig | ConfigStoreOptions) {
     this.nodesFile = NODES_FILE;
     if (
@@ -1352,6 +1357,22 @@ export class ConfigStore {
 
   getRedactedConfig(): ConfigResponse {
     return this.getRedacted();
+  }
+
+  /** Ordered live config nodes without cloning. Read-only: callers must never mutate them. */
+  peekNodes(): readonly NodeConfig[] {
+    if (this.orderedNodes?.source !== this.config.nodes) {
+      this.orderedNodes = {
+        source: this.config.nodes,
+        nodes: this.config.nodes.slice().sort((a, b) => a.order - b.order),
+      };
+    }
+    return this.orderedNodes.nodes;
+  }
+
+  /** Live config meters without cloning. Read-only: callers must never mutate them. */
+  peekPowerMeters(): readonly PowerMeterConfig[] {
+    return this.config.powerMeters ?? [];
   }
 
   getNodes(): NodeConfig[] {

@@ -403,6 +403,10 @@ export class ClusterManager {
   private running = false;
   private bootstrapped = false;
   private lastSnapshot: ClusterSnapshot | null = null;
+  /** Builds the client snapshot of the latest observation; run on broadcast or first read. */
+  private pendingAssembly: (() => ClusterSnapshot) | null = null;
+  /** One deep copy per completed poll, keyed by the (replaced, never mutated) collector snapshot. */
+  private isolatedNodes = new WeakMap<NodeSnapshot, NodeSnapshot>();
 
   constructor(configStore: ConfigStore, options?: ClusterManagerOptions) {
     this.configStore = configStore;
@@ -583,6 +587,8 @@ export class ClusterManager {
    *   are disposed & recreated cleanly so telemetry from different machines never mixes (H11).
    */
   syncCollectors(): void {
+    // Removing or retargeting nodes rewrites store state the last observation still has to report
+    this.materializeSnapshot();
     const allConfigNodes = this.configStore.getNodes();
     const allConfigIds = new Set(allConfigNodes.map((n) => n.id));
     const desiredNodes = allConfigNodes.filter((n) => n.enabled);
@@ -838,14 +844,16 @@ export class ClusterManager {
     };
 
     const freshNodes = Array.from(this.schedulers.values()).map((s) =>
-      structuredClone(s.collector.getLastSnapshot()),
+      this.copyForEnrichment(s.collector.getLastSnapshot()),
     );
+    const lastSnapshot =
+      freshNodes.length > 0 ? null : this.materializeSnapshot();
     const topologyForMeter =
       freshNodes.length > 0
         ? buildClusterTopology(freshNodes)
-        : this.lastSnapshot?.topology;
+        : lastSnapshot?.topology;
     const allCurrentNodes =
-      freshNodes.length > 0 ? freshNodes : (this.lastSnapshot?.nodes ?? []);
+      freshNodes.length > 0 ? freshNodes : (lastSnapshot?.nodes ?? []);
     const coveredSet = new Set(entry.config.nodeIds);
     const coveredNodes = allCurrentNodes.filter((n) => coveredSet.has(n.id));
     const meterNowMs = Date.now();
@@ -866,7 +874,7 @@ export class ClusterManager {
       meterSnapshot: entry.lastSnapshot,
       pollSeq: entry.pollSeq,
       coveredNodeConfigs: this.configStore
-        .getNodes()
+        .peekNodes()
         .filter((n) => coveredSet.has(n.id)),
       coveredNodeSnapshots: coveredNodes,
       nowMs: meterNowMs,
@@ -1062,52 +1070,68 @@ export class ClusterManager {
     }
   }
 
-  private safePublishSnapshot(broadcastToClients: boolean): ClusterSnapshot {
+  private safePublishSnapshot(broadcastToClients: boolean): void {
     try {
-      return this.publishSnapshot(broadcastToClients);
+      this.publishSnapshot(broadcastToClients);
     } catch (err) {
       console.error("[clusterManager] Snapshot assembly failed:", err);
-      if (this.lastSnapshot) return this.lastSnapshot;
-      const now = Date.now();
-      const allConfigured = this.configStore.getNodes();
-      return {
-        version: APP_VERSION,
-        generatedAt: now,
-        pollIntervalMs: this.configStore.getPollIntervalMs(),
-        summary: {
-          nodesOnline: 0,
-          nodesTotal: 0,
-          nodesConfigured: allConfigured.length,
-          nodesDisabled: allConfigured.filter((n) => !n.enabled).length,
-          enginesOnline: 0,
-          totalDecodeTps: 0,
-          totalPrefillTps: 0,
-          totalPowerW: null,
-          totalSensorPowerW: null,
-          totalWallMeterPowerW: null,
-          wallMeteredNodeCount: 0,
-          totalMemoryBytes: 0,
-          usedMemoryBytes: 0,
-          availableMemoryBytes: 0,
-          activeRequests: 0,
-          waitingRequests: 0,
-          totalOutputTokens: 0,
-          totalPromptTokens: 0,
-          totalRoceThroughputMBps: 0,
-          alertCounts: { critical: 0, warning: 0, info: 0 },
-          recentHistory: [],
-        },
-        nodes: [],
-        powerMeters: [],
-        topology: { links: [], tpGroups: [] },
-        alerts: [],
-        tokenTotals: [],
-        tokenSummary: this.tokenStore.getSummary(),
-        pricingState: this.pricingStore.getClientPricingState(),
-        activity: this.activityStore.getEvents(100),
-        achievementsSummary: this.achievementStore.getCompactSummary(),
-      };
     }
+  }
+
+  /** Builds the pending client snapshot, if any, and returns the newest one that assembled. */
+  private materializeSnapshot(): ClusterSnapshot | null {
+    const assemble = this.pendingAssembly;
+    if (assemble) {
+      this.pendingAssembly = null;
+      try {
+        this.lastSnapshot = assemble();
+      } catch (err) {
+        console.error("[clusterManager] Snapshot assembly failed:", err);
+      }
+    }
+    return this.lastSnapshot;
+  }
+
+  private makeEmptySnapshot(): ClusterSnapshot {
+    const now = Date.now();
+    const allConfigured = this.configStore.peekNodes();
+    return {
+      version: APP_VERSION,
+      generatedAt: now,
+      pollIntervalMs: this.configStore.getPollIntervalMs(),
+      summary: {
+        nodesOnline: 0,
+        nodesTotal: 0,
+        nodesConfigured: allConfigured.length,
+        nodesDisabled: allConfigured.filter((n) => !n.enabled).length,
+        enginesOnline: 0,
+        totalDecodeTps: 0,
+        totalPrefillTps: 0,
+        totalPowerW: null,
+        totalSensorPowerW: null,
+        totalWallMeterPowerW: null,
+        wallMeteredNodeCount: 0,
+        totalMemoryBytes: 0,
+        usedMemoryBytes: 0,
+        availableMemoryBytes: 0,
+        activeRequests: 0,
+        waitingRequests: 0,
+        totalOutputTokens: 0,
+        totalPromptTokens: 0,
+        totalRoceThroughputMBps: 0,
+        alertCounts: { critical: 0, warning: 0, info: 0 },
+        recentHistory: [],
+      },
+      nodes: [],
+      powerMeters: [],
+      topology: { links: [], tpGroups: [] },
+      alerts: [],
+      tokenTotals: [],
+      tokenSummary: this.tokenStore.getSummary(),
+      pricingState: this.pricingStore.getClientPricingState(),
+      activity: this.activityStore.getEvents(100),
+      achievementsSummary: this.achievementStore.getCompactSummary(),
+    };
   }
 
   private collectActiveModelNames(
@@ -1144,8 +1168,8 @@ export class ClusterManager {
 
   getPricingState(): LivePricingState {
     const activeModels = this.collectActiveModelNames(
-      this.lastSnapshot?.nodes,
-      this.tokenStore.getRows(),
+      this.materializeSnapshot()?.nodes,
+      this.tokenStore.peekRows(),
     );
     return this.pricingStore.getClientPricingState(activeModels);
   }
@@ -1163,43 +1187,61 @@ export class ClusterManager {
     };
   }
 
-  private publishSnapshot(broadcastToClients: boolean): ClusterSnapshot {
-    // Deep-clone collector-owned snapshots so downstream enrichment (TP linking,
-    // topology peerNodeId, alerts, recentHistory) NEVER mutates collector internals (H11).
+  /**
+   * Copies a collector-owned snapshot so downstream enrichment (TP linking, topology
+   * peerNodeId, alerts, recentHistory) NEVER mutates collector internals (H11).
+   * Node, engine, RDMA port and ANE objects are fresh on every call; anything deeper is
+   * shared by all observations of the same poll and is read-only.
+   */
+  private copyForEnrichment(source: NodeSnapshot): NodeSnapshot {
+    let isolated = this.isolatedNodes.get(source);
+    if (!isolated) {
+      isolated = structuredClone(source);
+      this.isolatedNodes.set(source, isolated);
+    }
+    const copy: NodeSnapshot = {
+      ...isolated,
+      engines: isolated.engines.map((e) => ({ ...e })),
+      rdma: isolated.rdma.map((p) => ({ ...p })),
+    };
+    if (copy.ane) copy.ane = { ...copy.ane };
+    return copy;
+  }
+
+  private publishSnapshot(broadcastToClients: boolean): void {
     const nodes = this.configStore
-      .getNodes()
+      .peekNodes()
       .filter((n) => n.enabled)
       .map((n) => this.schedulers.get(n.id)?.collector.getLastSnapshot())
       .filter((s): s is NodeSnapshot => Boolean(s))
-      .map((s) => structuredClone(s));
+      .map((s) => this.copyForEnrichment(s));
 
     const powerMeters = this.configStore
-      .getPowerMeters()
+      .peekPowerMeters()
       .filter((m) => m.enabled)
       .map((m) => this.meterSchedulers.get(m.id)?.lastSnapshot)
       .filter((s): s is PowerMeterSnapshot => Boolean(s))
       .map((s) => structuredClone(s));
 
-    const clusterSnapshot = this.assembleSnapshot(
-      nodes,
-      broadcastToClients,
-      powerMeters,
-    );
-    this.lastSnapshot = clusterSnapshot;
+    const assemble = this.observeNodes(nodes, broadcastToClients, powerMeters);
+    if (!broadcastToClients) {
+      this.pendingAssembly = assemble;
+      return;
+    }
 
-    if (broadcastToClients) {
-      for (const listener of this.snapshotListeners) {
-        try {
-          listener(clusterSnapshot);
-        } catch (err) {
-          console.warn(
-            "[clusterManager] Snapshot listener error:",
-            err instanceof Error ? err.message : err,
-          );
-        }
+    this.pendingAssembly = null;
+    const clusterSnapshot = assemble();
+    this.lastSnapshot = clusterSnapshot;
+    for (const listener of this.snapshotListeners) {
+      try {
+        listener(clusterSnapshot);
+      } catch (err) {
+        console.warn(
+          "[clusterManager] Snapshot listener error:",
+          err instanceof Error ? err.message : err,
+        );
       }
     }
-    return clusterSnapshot;
   }
 
   start(): void {
@@ -1391,8 +1433,10 @@ export class ClusterManager {
   }
 
   getLastSnapshot(): ClusterSnapshot {
-    if (this.lastSnapshot) return this.lastSnapshot;
-    return this.safePublishSnapshot(false);
+    if (!this.lastSnapshot && !this.pendingAssembly) {
+      this.safePublishSnapshot(false);
+    }
+    return this.materializeSnapshot() ?? this.makeEmptySnapshot();
   }
 
   /**
@@ -1429,7 +1473,8 @@ export class ClusterManager {
       for (const { entry, snap } of meterResults) {
         this.applyCompletedMeterPoll(entry, snap);
       }
-      return this.safePublishSnapshot(true);
+      this.safePublishSnapshot(true);
+      return this.getLastSnapshot();
     }
 
     const promises = entries.map(
@@ -1475,7 +1520,8 @@ export class ClusterManager {
     );
 
     await Promise.allSettled([...promises, ...meterPromises]);
-    return this.safePublishSnapshot(true);
+    this.safePublishSnapshot(true);
+    return this.getLastSnapshot();
   }
 
   /**
@@ -1754,11 +1800,16 @@ export class ClusterManager {
     }
   }
 
-  private assembleSnapshot(
+  /**
+   * Records one observation in every store (history, tokens, energy, comparisons, badges,
+   * activity). Output-only parts are left to the returned closure, which must run before
+   * anything else changes the stores.
+   */
+  private observeNodes(
     nodes: NodeSnapshot[],
     isBroadcastTick = true,
     powerMeters: PowerMeterSnapshot[] = [],
-  ): ClusterSnapshot {
+  ): () => ClusterSnapshot {
     const now = Date.now();
     const pollIntervalMs = this.configStore.getPollIntervalMs();
     const staleThresholdMs = getNodeStaleThresholdMs(pollIntervalMs);
@@ -2083,8 +2134,6 @@ export class ClusterManager {
           delete eng.tokenCounterEpochId;
         }
       }
-
-      node.recentHistory = this.historyStore.getRecentNodeHistory(node.id, 60);
     }
 
     // Emit clean recovery activity events for alerts that cleared (M9)
@@ -2113,7 +2162,7 @@ export class ClusterManager {
     if (recordFleetPoint) {
       this.pendingFleetHistoryUpdate = false;
     }
-    const { summary, enrichedPowerMeters } = this.computeFleetSummary(
+    const { summary, enrichedPowerMeters, tokenTotals } = this.computeFleetSummary(
       nodes,
       powerMeters,
       allAlerts,
@@ -2130,15 +2179,13 @@ export class ClusterManager {
       pollIntervalMs,
     );
 
-    const tokenRows = this.tokenStore.getRows();
-    const tokenSummary = this.tokenStore.getSummary();
     const newlyUnlocked = this.achievementStore.observeClusterSnapshot({
-      configuredNodes: this.configStore.getNodes(),
+      configuredNodes: this.configStore.peekNodes(),
       nodes,
       powerMeters: enrichedPowerMeters,
       topology,
-      tokenRows,
-      tokenSummary,
+      tokenRows: this.tokenStore.peekRows(),
+      tokenSummary: tokenTotals,
       pricingOverrides: this.pricingStore.getRates(),
       lifetimeEnergy: this.energyStore.getLifetimeMeasuredKwh(),
       specEpochByEngineKey,
@@ -2146,21 +2193,31 @@ export class ClusterManager {
       pollIntervalMs,
     });
     this.emitAchievementUnlockActivity(newlyUnlocked);
-    const activeModels = this.collectActiveModelNames(nodes, tokenRows);
-    return {
-      version: APP_VERSION,
-      generatedAt: now,
-      pollIntervalMs,
-      summary,
-      nodes,
-      powerMeters: enrichedPowerMeters,
-      topology,
-      alerts: allAlerts,
-      tokenTotals: tokenRows,
-      tokenSummary,
-      pricingState: this.pricingStore.getClientPricingState(activeModels),
-      activity: this.activityStore.getEvents(100),
-      achievementsSummary: this.achievementStore.getCompactSummary(),
+    const pricing = this.pricingStore.capture();
+    const activity = this.activityStore.getEvents(100);
+    return () => {
+      for (const node of nodes) {
+        node.recentHistory = this.historyStore.getRecentNodeHistory(node.id, 60);
+      }
+      const tokenRows = this.tokenStore.getRows();
+      return {
+        version: APP_VERSION,
+        generatedAt: now,
+        pollIntervalMs,
+        summary,
+        nodes,
+        powerMeters: enrichedPowerMeters,
+        topology,
+        alerts: allAlerts,
+        tokenTotals: tokenRows,
+        tokenSummary: this.tokenStore.getSummary(),
+        pricingState: this.pricingStore.getClientPricingState(
+          this.collectActiveModelNames(nodes, tokenRows),
+          pricing,
+        ),
+        activity,
+        achievementsSummary: this.achievementStore.getCompactSummary(),
+      };
     };
   }
 
@@ -2183,7 +2240,11 @@ export class ClusterManager {
     now: number,
     pollIntervalMs: number,
     recordFleetHistory = false,
-  ): { summary: FleetSummary; enrichedPowerMeters: PowerMeterSnapshot[] } {
+  ): {
+    summary: FleetSummary;
+    enrichedPowerMeters: PowerMeterSnapshot[];
+    tokenTotals: TokenSummary;
+  } {
     // P1-6 / P2-2: Exclude stale/offline/degraded/sleeping/initializing nodes from live fleet summary and history
     const freshOnlineNodes = nodes.filter((n) =>
       isNodeFreshOnline(n, now, pollIntervalMs),
@@ -2204,9 +2265,9 @@ export class ClusterManager {
 
     // Enrich each power meter with sensorPowerW across covered fresh-online nodes, overheadW,
     // and read-only calibration fallback metadata (never altering measured wall/fleet power).
-    const allConfigured = this.configStore.getNodes();
+    const allConfigured = this.configStore.peekNodes();
     const allMetersById = new Map(
-      this.configStore.getPowerMeters().map((cfg) => [cfg.id, cfg]),
+      this.configStore.peekPowerMeters().map((cfg) => [cfg.id, cfg]),
     );
     const meteredNodeIds = new Set<string>();
     let totalWallMeterPowerW = 0;
@@ -2341,9 +2402,9 @@ export class ClusterManager {
       );
     }
 
-    const lifetimeTotals = this.tokenStore.getLifetimeTotals();
-    const totalOutputTokens = lifetimeTotals.outputTokens;
-    const totalPromptTokens = lifetimeTotals.promptTokens;
+    const tokenTotals = this.tokenStore.peekSummary();
+    const totalOutputTokens = tokenTotals.outputTokens;
+    const totalPromptTokens = tokenTotals.promptTokens;
 
     const alertCounts = { critical: 0, warning: 0, info: 0 };
     for (const a of alerts) {
@@ -2396,6 +2457,6 @@ export class ClusterManager {
       recentHistory: this.historyStore.getRecentFleetHistory(60),
     };
 
-    return { summary, enrichedPowerMeters };
+    return { summary, enrichedPowerMeters, tokenTotals };
   }
 }
