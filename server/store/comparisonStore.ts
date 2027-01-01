@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   type AlignedInferenceEnergyInterval,
@@ -66,6 +65,7 @@ import {
   toUtcDateKey,
 } from "../../shared/energyAccounting.ts";
 import { getConfigDir } from "../config.ts";
+import { JournaledFile } from "./journaledFile.ts";
 
 const SCHEMA_VERSION = 1 as const;
 const MAX_ENGINE_OBS_STATES = 256;
@@ -137,20 +137,6 @@ function ensurePrivateDirSync(dir: string): void {
       } catch {
         // Ignore chmod failures on filesystems without POSIX permissions
       }
-      if (cur === created) break;
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  }
-}
-
-async function ensurePrivateDirAsync(dir: string): Promise<void> {
-  const created = await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-  if (created) {
-    let cur = dir;
-    while (cur && cur.length >= created.length) {
-      await fsp.chmod(cur, 0o700).catch(() => undefined);
       if (cur === created) break;
       const parent = path.dirname(cur);
       if (parent === cur) break;
@@ -473,6 +459,11 @@ interface NodeFollowerSpan {
   ineligibleReason: ComparisonEnergyUnavailableReason | null;
 }
 
+/** Full replacement for each changed day; null when the day is gone. */
+interface ComparisonDaysDelta {
+  days: Record<string, ComparisonDailyBucketDisk | null>;
+}
+
 export interface ComparisonStoreOptions {
   filePath?: string;
   readOnly?: boolean;
@@ -515,11 +506,9 @@ export class ComparisonStore {
   private pendingAlignedIntervals: AlignedInferenceEnergyInterval[] = [];
 
   private persistTimer: NodeJS.Timeout | null = null;
-  private dirty = false;
-  private saveVersion = 0;
-  private savedVersion = 0;
-  private writeQueue: Promise<void> = Promise.resolve();
-  private saveSeq = 0;
+  /** Days added, changed or deleted since the last save. */
+  private changedDays = new Set<string>();
+  private file: JournaledFile<Set<string>, ComparisonDaysDelta>;
 
   constructor(opts?: ComparisonStoreOptions | string) {
     if (typeof opts === "string") {
@@ -535,18 +524,27 @@ export class ComparisonStore {
       this.maxIntervalMs = opts?.maxIntervalMs ?? MAX_OBSERVATION_GAP_MS;
     }
 
+    this.file = new JournaledFile(this.filePath, "comparisonStore", {
+      takeChanges: () => this.takeChanges(),
+      restoreChanges: (changes) => {
+        for (const dateKey of changes) this.changedDays.add(dateKey);
+      },
+      encodeChanges: (changes) => this.encodeChanges(changes),
+      snapshotChunks: () => this.snapshotChunks(),
+    });
+
     if (!this.readOnly) {
       this.loadFromDisk();
       this.persistTimer = setInterval(() => {
-        if (this.dirty) void this.save();
+        if (this.file.needsSave()) void this.save();
       }, 30_000);
       this.persistTimer.unref();
     }
   }
 
-  private markDirty(): void {
-    this.saveVersion += 1;
-    this.dirty = true;
+  private markDirty(dateKey: string): void {
+    this.changedDays.add(dateKey);
+    this.file.markDirty();
   }
 
   private loadFromDisk(): void {
@@ -566,7 +564,9 @@ export class ComparisonStore {
         return;
       }
 
-      for (const rawDay of Object.values(parsed.days)) {
+      const days = parsed.days;
+      this.file.replay(parsed, (delta) => Object.assign(days, delta.days));
+      for (const rawDay of Object.values(days)) {
         const sanitized = sanitizeDailyBucket(rawDay);
         if (sanitized) {
           this.dailyBuckets.set(sanitized.date, sanitized);
@@ -585,6 +585,7 @@ export class ComparisonStore {
       const base = path.basename(this.filePath);
       const backupPath = path.join(dir, `${base}.corrupt.${Date.now()}`);
       fs.renameSync(this.filePath, backupPath);
+      this.file.backupJournals();
       try {
         fs.chmodSync(backupPath, 0o600);
       } catch {
@@ -593,6 +594,12 @@ export class ComparisonStore {
     } catch {
       // ignore backup failure
     }
+  }
+
+  private deleteDay(dateKey: string): void {
+    this.dailyBuckets.delete(dateKey);
+    this.omittedKeysByDay.delete(dateKey);
+    this.changedDays.add(dateKey);
   }
 
   private pruneRetention(refNowMs = this.nowFn(), markOnPrune = false): void {
@@ -604,8 +611,7 @@ export class ComparisonStore {
       );
       for (const dateKey of Array.from(this.dailyBuckets.keys())) {
         if (dateKey < cutoffDate) {
-          this.dailyBuckets.delete(dateKey);
-          this.omittedKeysByDay.delete(dateKey);
+          this.deleteDay(dateKey);
           pruned = true;
         }
       }
@@ -620,14 +626,13 @@ export class ComparisonStore {
       const keys = Array.from(this.dailyBuckets.keys()).sort();
       const excess = keys.length - COMPARISON_DAILY_RETENTION_DAYS;
       for (let i = 0; i < excess; i++) {
-        this.dailyBuckets.delete(keys[i]);
-        this.omittedKeysByDay.delete(keys[i]);
+        this.deleteDay(keys[i]);
         pruned = true;
       }
     }
 
     if (pruned && markOnPrune) {
-      this.markDirty();
+      this.file.markDirty();
     }
   }
 
@@ -674,7 +679,7 @@ export class ComparisonStore {
           bucket.omittedCohortCountIsLowerBound = true;
         }
       }
-      this.markDirty();
+      this.markDirty(dateKey);
       return null;
     }
 
@@ -684,7 +689,7 @@ export class ComparisonStore {
       observedAt,
     );
     bucket.cohorts[cohortKey] = created;
-    this.markDirty();
+    this.markDirty(dateKey);
     return created;
   }
 
@@ -1060,7 +1065,7 @@ export class ComparisonStore {
             if (!evalRes.tpComplete) {
               addEnergyUnavailableReason(acc, "partial-tp");
             }
-            this.markDirty();
+            this.markDirty(dateKey);
           }
         } else if (
           evalRes.reason === "colocated-models" ||
@@ -1162,12 +1167,11 @@ export class ComparisonStore {
             ineligibleReason: reason,
           });
           if (ownerCohortKey !== null) {
-            const acc = this.dailyBuckets.get(toUtcDateKey(obsTs))?.cohorts[
-              ownerCohortKey
-            ];
+            const dateKey = toUtcDateKey(obsTs);
+            const acc = this.dailyBuckets.get(dateKey)?.cohorts[ownerCohortKey];
             if (acc) {
               addEnergyUnavailableReason(acc, reason);
-              this.markDirty();
+              this.markDirty(dateKey);
             }
           }
         }
@@ -1466,7 +1470,7 @@ export class ComparisonStore {
           const acc = dayBucket.cohorts[ck];
           if (acc) {
             addEnergyUnavailableReason(acc, reasonToRecord);
-            this.markDirty();
+            this.markDirty(dateKey);
           }
         }
       }
@@ -1493,7 +1497,7 @@ export class ComparisonStore {
         outputTokens: sliceOut,
         powerBasis: interval.powerBasis,
       });
-      this.markDirty();
+      this.markDirty(slice.dateKey);
     }
     return true;
   }
@@ -1502,12 +1506,14 @@ export class ComparisonStore {
    * Seeds deterministic synthetic daily buckets (used by `DemoClusterManager` in readOnly mode).
    */
   seedSyntheticDays(days: readonly ComparisonDailyBucketDisk[]): void {
+    for (const dateKey of this.dailyBuckets.keys()) this.changedDays.add(dateKey);
     this.dailyBuckets.clear();
     this.omittedKeysByDay.clear();
     for (const rawDay of days) {
       const sanitized = sanitizeDailyBucket(rawDay);
       if (sanitized) {
         this.dailyBuckets.set(sanitized.date, sanitized);
+        this.changedDays.add(sanitized.date);
       }
     }
     this.pruneRetention();
@@ -1650,63 +1656,40 @@ export class ComparisonStore {
     return total;
   }
 
-  private buildSerializedPayload(): string {
+  private takeChanges(): Set<string> {
     this.pruneRetention(this.nowFn(), false);
-    const days: Record<string, ComparisonDailyBucketDisk> = {};
-    for (const dateKey of Array.from(this.dailyBuckets.keys()).sort()) {
-      const rawDay = this.dailyBuckets.get(dateKey)!;
-      const sanitized = sanitizeDailyBucket(rawDay);
-      if (sanitized) {
-        days[dateKey] = sanitized;
-      }
+    const taken = this.changedDays;
+    this.changedDays = new Set();
+    return taken;
+  }
+
+  private encodeChanges(changes: Set<string>): ComparisonDaysDelta | null {
+    if (changes.size === 0) return null;
+    const days: ComparisonDaysDelta["days"] = {};
+    for (const dateKey of changes) {
+      days[dateKey] = sanitizeDailyBucket(this.dailyBuckets.get(dateKey));
     }
-    const payload: ComparisonStoreDiskState = {
-      version: SCHEMA_VERSION,
-      updatedAt: this.nowFn(),
-      days,
-    };
-    return JSON.stringify(payload);
+    return { days };
+  }
+
+  private *snapshotChunks(): Iterable<string> {
+    yield `"version":${SCHEMA_VERSION},"updatedAt":${this.nowFn()},"days":{`;
+    let sep = "";
+    for (const dateKey of Array.from(this.dailyBuckets.keys()).sort()) {
+      const sanitized = sanitizeDailyBucket(this.dailyBuckets.get(dateKey));
+      if (!sanitized) continue;
+      yield `${sep}${JSON.stringify(dateKey)}:${JSON.stringify(sanitized)}`;
+      sep = ",";
+    }
+    yield "}";
   }
 
   save(): Promise<void> {
-    if (this.readOnly) return Promise.resolve();
-    const targetVersion = this.saveVersion;
-    const serialized = this.buildSerializedPayload();
-    const seq = ++this.saveSeq;
-    const tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
-
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await ensurePrivateDirAsync(path.dirname(this.filePath));
-          await fsp.writeFile(tmp, serialized, {
-            encoding: "utf8",
-            mode: 0o600,
-          });
-          await fsp.chmod(tmp, 0o600).catch(() => undefined);
-          await fsp.rename(tmp, this.filePath);
-          if (targetVersion > this.savedVersion) {
-            this.savedVersion = targetVersion;
-          }
-          if (this.savedVersion >= this.saveVersion) {
-            this.dirty = false;
-          }
-        } catch (err) {
-          this.dirty = true;
-          await fsp.unlink(tmp).catch(() => undefined);
-          console.error(
-            "[comparisonStore] Failed to save comparisons.json:",
-            err instanceof Error ? err.message : "write error",
-          );
-        }
-      });
-
-    return this.writeQueue;
+    return this.readOnly ? Promise.resolve() : this.file.save();
   }
 
   isDirty(): boolean {
-    return this.dirty;
+    return this.file.isDirty();
   }
 
   async dispose(timeoutMs = 3000): Promise<boolean> {
@@ -1716,16 +1699,6 @@ export class ComparisonStore {
     }
     if (this.readOnly) return true;
     this.pruneRetention(this.nowFn(), true);
-    const pending = this.dirty ? this.save() : this.writeQueue;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      pending.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    return !this.dirty;
+    return this.file.close(timeoutMs);
   }
 }

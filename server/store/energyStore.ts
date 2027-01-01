@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   getNodeStaleThresholdMs,
@@ -69,6 +68,7 @@ import {
   type PricingRateOverrides,
 } from "../../shared/pricing.ts";
 import { getConfigDir } from "../config.ts";
+import { JournaledFile } from "./journaledFile.ts";
 
 const SCHEMA_VERSION = 1;
 const MIN_METER_POLL_INTERVAL_MS = 3_000;
@@ -309,20 +309,6 @@ function ensurePrivateDirSync(dir: string): void {
   }
 }
 
-async function ensurePrivateDirAsync(dir: string): Promise<void> {
-  const created = await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-  if (created) {
-    let cur = dir;
-    while (cur && cur.length >= created.length) {
-      await fsp.chmod(cur, 0o700).catch(() => undefined);
-      if (cur === created) break;
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Persisted Bucket Structures (Schema v1 — Bounded UTC Hourly + Daily)
 // ---------------------------------------------------------------------------
@@ -400,6 +386,20 @@ interface PersistedEnergyFile {
   lifetimeMeasuredSinceDate?: string | null;
   daily: StoredEnergyBucket[];
   hourly: StoredEnergyBucket[];
+}
+
+/** Keys of buckets added, changed or deleted since the last save. */
+interface EnergyChanges {
+  daily: Set<string>;
+  hourly: Set<string>;
+}
+
+/** Full replacement for each changed bucket; null when the bucket is gone. */
+interface EnergyDelta {
+  lifetimeMeasuredKwh: number;
+  lifetimeMeasuredSinceDate: string | null;
+  daily: Record<string, StoredEnergyBucket | null>;
+  hourly: Record<string, StoredEnergyBucket | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,11 +905,8 @@ export class EnergyStore {
   private spanSeq = 0;
 
   private persistTimer: NodeJS.Timeout | null = null;
-  private dirty = false;
-  private saveVersion = 0;
-  private savedVersion = 0;
-  private writeQueue: Promise<void> = Promise.resolve();
-  private saveSeq = 0;
+  private changes: EnergyChanges = { daily: new Set(), hourly: new Set() };
+  private file: JournaledFile<EnergyChanges, EnergyDelta>;
 
   constructor(opts?: EnergyStoreOptions | string) {
     if (typeof opts === "string") {
@@ -933,20 +930,25 @@ export class EnergyStore {
       this.onAlignedInterval = opts?.onAlignedInterval;
     }
 
+    this.file = new JournaledFile(this.filePath, "energyStore", {
+      takeChanges: () => this.takeChanges(),
+      restoreChanges: (changes) => {
+        for (const key of changes.daily) this.changes.daily.add(key);
+        for (const key of changes.hourly) this.changes.hourly.add(key);
+      },
+      encodeChanges: (changes) => this.encodeChanges(changes),
+      snapshotChunks: () => this.snapshotChunks(),
+    });
+
     if (!this.readOnly) {
       this.load();
       this.persistTimer = setInterval(() => {
-        if (this.dirty) {
+        if (this.file.needsSave()) {
           void this.save();
         }
       }, 30_000);
       this.persistTimer.unref();
     }
-  }
-
-  private markDirty(): void {
-    this.saveVersion += 1;
-    this.dirty = true;
   }
 
   private backupCorruptFileSync(): void {
@@ -964,6 +966,7 @@ export class EnergyStore {
       console.error(
         `[energyStore] Preserved corrupt ${path.basename(this.filePath)} backup at ${path.basename(backupPath)}`,
       );
+      this.file.backupJournals();
     } catch {
       console.error("[energyStore] Failed to back up corrupt energy.json");
     }
@@ -978,16 +981,25 @@ export class EnergyStore {
         this.backupCorruptFileSync();
         return;
       }
-      if (Array.isArray(parsed.daily)) {
-        for (const item of parsed.daily) {
-          const b = sanitizeStoredBucket(item, false);
-          if (b) this.dailyBuckets.set(b.key, b);
+      const journaled: Pick<EnergyDelta, "daily" | "hourly"> = { daily: {}, hourly: {} };
+      this.file.replay(parsed, (delta) => {
+        Object.assign(journaled.daily, delta.daily);
+        Object.assign(journaled.hourly, delta.hourly);
+        parsed.lifetimeMeasuredKwh = delta.lifetimeMeasuredKwh;
+        parsed.lifetimeMeasuredSinceDate = delta.lifetimeMeasuredSinceDate;
+      });
+      for (const [buckets, stored, newer, isHourly] of [
+        [this.dailyBuckets, parsed.daily, journaled.daily, false],
+        [this.hourlyBuckets, parsed.hourly, journaled.hourly, true],
+      ] as const) {
+        for (const item of Array.isArray(stored) ? stored : []) {
+          const b = sanitizeStoredBucket(item, isHourly);
+          if (b) buckets.set(b.key, b);
         }
-      }
-      if (Array.isArray(parsed.hourly)) {
-        for (const item of parsed.hourly) {
-          const b = sanitizeStoredBucket(item, true);
-          if (b) this.hourlyBuckets.set(b.key, b);
+        for (const [key, item] of Object.entries(newer)) {
+          const b = sanitizeStoredBucket(item, isHourly);
+          if (b) buckets.set(b.key, b);
+          else buckets.delete(key);
         }
       }
       this.pruneRetention();
@@ -1009,7 +1021,7 @@ export class EnergyStore {
         this.lifetimeMeasuredKwh = retained.totalKwh;
         this.lifetimeMeasuredSinceDate = retained.sinceDate;
         if (retained.totalKwh > 0 || retained.sinceDate !== null) {
-          this.markDirty();
+          this.file.markDirty();
         }
       }
     } catch {
@@ -1073,6 +1085,7 @@ export class EnergyStore {
       const excess = keys.length - ENERGY_DAILY_RETENTION_DAYS;
       for (let i = 0; i < excess; i++) {
         this.dailyBuckets.delete(keys[i]);
+        this.changes.daily.add(keys[i]);
       }
     }
     if (this.hourlyBuckets.size > ENERGY_HOURLY_RETENTION_HOURS) {
@@ -1080,11 +1093,14 @@ export class EnergyStore {
       const excess = keys.length - ENERGY_HOURLY_RETENTION_HOURS;
       for (let i = 0; i < excess; i++) {
         this.hourlyBuckets.delete(keys[i]);
+        this.changes.hourly.add(keys[i]);
       }
     }
   }
 
+  /** Callers get the bucket to modify it, so it counts as changed. */
   private getOrCreateDailyBucket(dateKey: string): StoredEnergyBucket {
+    this.changes.daily.add(dateKey);
     let b = this.dailyBuckets.get(dateKey);
     if (!b) {
       b = makeEmptyStoredBucket(dateKey, dateKey);
@@ -1094,11 +1110,13 @@ export class EnergyStore {
     return b;
   }
 
+  /** Callers get the bucket to modify it, so it counts as changed. */
   private getOrCreateHourlyBucket(
     hourKey: string,
     dateKey: string,
     hour: number,
   ): StoredEnergyBucket {
+    this.changes.hourly.add(hourKey);
     let b = this.hourlyBuckets.get(hourKey);
     if (!b) {
       b = makeEmptyStoredBucket(hourKey, dateKey, hour);
@@ -1442,6 +1460,8 @@ export class EnergyStore {
         const promoKwh = eSpan.totalKwh * (slice.durationMs / totalDur);
         const daily = this.dailyBuckets.get(slice.dateKey);
         const hourly = this.hourlyBuckets.get(slice.hourKey);
+        this.changes.daily.add(slice.dateKey);
+        this.changes.hourly.add(slice.hourKey);
         for (const bucket of [daily, hourly]) {
           if (!bucket) continue;
           if (eSpan.kind === "meter") {
@@ -1472,7 +1492,7 @@ export class EnergyStore {
       ...eSpan.alignedSpans,
       ...toPromote,
     ]);
-    this.markDirty();
+    this.file.markDirty();
   }
 
   private reconcileEnergyAndTokenSpans(): void {
@@ -1658,7 +1678,7 @@ export class EnergyStore {
             ...tSpan.alignedSpans,
             common,
           ]);
-          this.markDirty();
+          this.file.markDirty();
 
           if (
             this.onAlignedInterval &&
@@ -1789,7 +1809,7 @@ export class EnergyStore {
         isMixedWallMeter,
       );
     }
-    this.markDirty();
+    this.file.markDirty();
 
     // Register span for exact overlap alignment with valid token intervals
     this.registerEnergySpan({
@@ -1836,7 +1856,7 @@ export class EnergyStore {
     const hourly = this.getOrCreateHourlyBucket(s.hourKey, s.dateKey, s.hour);
     const hm = this.getOrCreateMeterEntry(hourly, meterId, name, vendor, nodeIds);
     if (hm) hm.gapCount += 1;
-    this.markDirty();
+    this.file.markDirty();
   }
 
   private recordNodeGap(
@@ -1854,7 +1874,7 @@ export class EnergyStore {
     const hourly = this.getOrCreateHourlyBucket(s.hourKey, s.dateKey, s.hour);
     const hn = this.getOrCreateNodeEntry(hourly, nodeId, nodeName, vendor);
     if (hn) hn.gapCount += 1;
-    this.markDirty();
+    this.file.markDirty();
   }
 
   private commitSensorSegment(seg: PendingSensorSegment): void {
@@ -1910,7 +1930,7 @@ export class EnergyStore {
               : Math.max(nEntry.peakComponentPowerW, peakW);
         }
       }
-      this.markDirty();
+      this.file.markDirty();
     }
 
     // 2. Uncovered sub-intervals -> componentUnmeteredKwh (contributes to measuredTotalKwh!)
@@ -1966,7 +1986,7 @@ export class EnergyStore {
         }
       }
       this.creditNodeCoveredDuration(seg.nodeId, seg.nodeName, seg.vendor, iv);
-      this.markDirty();
+      this.file.markDirty();
 
       this.registerEnergySpan({
         kind: "node",
@@ -2890,7 +2910,7 @@ export class EnergyStore {
           hourly.coincidentPeakByVendor[filter] ?? -1,
           coincidentW,
         );
-        this.markDirty();
+        this.file.markDirty();
       }
     }
   }
@@ -2949,13 +2969,17 @@ export class EnergyStore {
       copy.nodes = normNodes;
       return copy;
     };
+    for (const key of this.dailyBuckets.keys()) this.changes.daily.add(key);
+    for (const key of this.hourlyBuckets.keys()) this.changes.hourly.add(key);
     this.dailyBuckets.clear();
     this.hourlyBuckets.clear();
     for (const b of daily) {
       this.dailyBuckets.set(b.key, normalizeBucket(b));
+      this.changes.daily.add(b.key);
     }
     for (const b of hourly) {
       this.hourlyBuckets.set(b.key, normalizeBucket(b));
+      this.changes.hourly.add(b.key);
     }
     this.pruneRetention();
     const retained = this.computeRetainedLifetimeMeasuredKwh();
@@ -4017,61 +4041,56 @@ export class EnergyStore {
     };
   }
 
-  private buildSerializedPayload(): string {
+  private takeChanges(): EnergyChanges {
     this.pruneRetention();
-    const daily = Array.from(this.dailyBuckets.values()).sort((a, b) =>
-      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-    );
-    const hourly = Array.from(this.hourlyBuckets.values()).sort((a, b) =>
-      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-    );
-    const payload: PersistedEnergyFile = {
+    const taken = this.changes;
+    this.changes = { daily: new Set(), hourly: new Set() };
+    return taken;
+  }
+
+  private encodeChanges(changes: EnergyChanges): EnergyDelta | null {
+    if (changes.daily.size === 0 && changes.hourly.size === 0) return null;
+    const delta: EnergyDelta = {
+      lifetimeMeasuredKwh: this.lifetimeMeasuredKwh,
+      lifetimeMeasuredSinceDate: this.lifetimeMeasuredSinceDate,
+      daily: {},
+      hourly: {},
+    };
+    for (const key of changes.daily) delta.daily[key] = this.dailyBuckets.get(key) ?? null;
+    for (const key of changes.hourly) delta.hourly[key] = this.hourlyBuckets.get(key) ?? null;
+    return delta;
+  }
+
+  private *snapshotChunks(): Iterable<string> {
+    const meta: Omit<PersistedEnergyFile, "daily" | "hourly"> = {
       schemaVersion: SCHEMA_VERSION,
       savedAt: this.nowFn(),
       lifetimeMeasuredKwh: this.lifetimeMeasuredKwh,
       lifetimeMeasuredSinceDate: this.lifetimeMeasuredSinceDate,
-      daily,
-      hourly,
     };
-    return JSON.stringify(payload);
+    yield JSON.stringify(meta).slice(1, -1);
+    for (const [name, buckets] of [
+      ["daily", this.dailyBuckets],
+      ["hourly", this.hourlyBuckets],
+    ] as const) {
+      yield `,"${name}":[`;
+      let sep = "";
+      for (const key of Array.from(buckets.keys()).sort()) {
+        const bucket = buckets.get(key);
+        if (!bucket) continue; // deleted while the snapshot was being written
+        yield sep + JSON.stringify(bucket);
+        sep = ",";
+      }
+      yield "]";
+    }
   }
 
   save(): Promise<void> {
-    if (this.readOnly) return Promise.resolve();
-    const targetVersion = this.saveVersion;
-    const serialized = this.buildSerializedPayload();
-    const seq = ++this.saveSeq;
-    const tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
-
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await ensurePrivateDirAsync(path.dirname(this.filePath));
-          await fsp.writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });
-          await fsp.chmod(tmp, 0o600).catch(() => undefined);
-          await fsp.rename(tmp, this.filePath);
-          if (targetVersion > this.savedVersion) {
-            this.savedVersion = targetVersion;
-          }
-          if (this.savedVersion >= this.saveVersion) {
-            this.dirty = false;
-          }
-        } catch (err) {
-          this.dirty = true;
-          await fsp.unlink(tmp).catch(() => undefined);
-          console.error(
-            "[energyStore] Failed to save energy.json:",
-            err instanceof Error ? err.message : "write error",
-          );
-        }
-      });
-
-    return this.writeQueue;
+    return this.readOnly ? Promise.resolve() : this.file.save();
   }
 
   isDirty(): boolean {
-    return this.dirty;
+    return this.file.isDirty();
   }
 
   async dispose(timeoutMs = 3000): Promise<boolean> {
@@ -4081,16 +4100,6 @@ export class EnergyStore {
     }
     this.flushPending();
     if (this.readOnly) return true;
-    const pending = this.dirty ? this.save() : this.writeQueue;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      pending.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    return !this.dirty;
+    return this.file.close(timeoutMs);
   }
 }

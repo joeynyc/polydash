@@ -4,6 +4,12 @@ All notable changes to `polydash` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Much smaller periodic saves:** `history.json`, `energy.json`, and `comparisons.json` are no longer rewritten in full every 30 seconds. Changes are appended to `<file>.journal.<id>` and folded into the main file at least every 30 minutes and on a clean stop. Existing files load unchanged. To downgrade, stop the server cleanly first: after a crash, an older release reads the main file but not the journal, and so misses up to about the last 30 minutes. `history.json` is now created with `0600` permissions like the other state files.
+
 ## [0.1.0] - 2027-01-01
 
 Initial **early-beta community preview** of **`polydash`** (`Copyright (c) 2026 Devocracy srl`, MIT License). Provided **"as is"** without warranty and not yet intended for production use; shared early to gather feedback and community contributions.

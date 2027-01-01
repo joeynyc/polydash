@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   MAX_PLAUSIBLE_DECODE_TPS,
@@ -8,9 +7,11 @@ import {
   type HistoryPoint,
 } from "../../shared/types.ts";
 import { getConfigDir } from "../config.ts";
+import { JournaledFile } from "./journaledFile.ts";
 
 const SHORT_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
 const SHORT_MAX_POINTS = 3000; // ~2h @ 2.5s = 2880 points
+const SHORT_PERSISTED_POINTS = 600; // ~25m, to keep the disk file light
 const LONG_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
 const LONG_BUCKET_MS = 60 * 1000; // 1 minute
 const LONG_MAX_POINTS = 1440;
@@ -90,6 +91,39 @@ interface NodeHistorySeries {
   lastLongBucketTs: number;
 }
 
+/** How many points were appended to each persisted series since the last save. */
+interface HistoryChanges {
+  removed: Set<string>;
+  nodes: Map<string, { short: number; long: number }>;
+  fleet: number;
+}
+
+/** Keep the last `keep` persisted points, then append `add`. */
+interface SeriesDelta<T> {
+  keep: number;
+  add: T[];
+}
+
+interface HistoryDelta {
+  removed: string[];
+  nodes: Record<string, { short: SeriesDelta<HistoryPoint>; long: SeriesDelta<HistoryPoint> }>;
+  fleet: SeriesDelta<FleetHistoryPoint>;
+}
+
+/**
+ * Live series only drop points at the front and add at the back, so "N points were added" is
+ * enough to describe the last `maxPersisted` points relative to what the previous save held.
+ */
+function seriesDelta<T>(points: T[], added: number, maxPersisted: number): SeriesDelta<T> {
+  const size = Math.min(points.length, maxPersisted);
+  const fresh = Math.min(added, size);
+  return { keep: size - fresh, add: points.slice(points.length - fresh) };
+}
+
+function applySeriesDelta<T>(points: T[], delta: SeriesDelta<T>): T[] {
+  return points.slice(Math.max(0, points.length - delta.keep)).concat(delta.add);
+}
+
 export interface HistoryStoreOptions {
   filePath?: string;
   readOnly?: boolean;
@@ -101,11 +135,8 @@ export class HistoryStore {
   private filePath: string;
   private readOnly: boolean;
   private persistTimer: NodeJS.Timeout | null = null;
-  private dirty = false;
-  private saveVersion = 0;
-  private savedVersion = 0;
-  private writeQueue: Promise<void> = Promise.resolve();
-  private saveSeq = 0;
+  private changes: HistoryChanges = { removed: new Set(), nodes: new Map(), fleet: 0 };
+  private file: JournaledFile<HistoryChanges, HistoryDelta>;
 
   constructor(opts?: HistoryStoreOptions | string) {
     if (typeof opts === "string") {
@@ -116,20 +147,22 @@ export class HistoryStore {
       this.readOnly = Boolean(opts?.readOnly);
     }
 
+    this.file = new JournaledFile(this.filePath, "historyStore", {
+      takeChanges: () => this.takeChanges(),
+      restoreChanges: (changes) => this.restoreChanges(changes),
+      encodeChanges: (changes) => this.encodeChanges(changes),
+      snapshotChunks: () => this.snapshotChunks(),
+    });
+
     if (!this.readOnly) {
       this.load();
       this.persistTimer = setInterval(() => {
-        if (this.dirty) {
+        if (this.file.needsSave()) {
           void this.save();
         }
       }, 30_000);
       this.persistTimer.unref();
     }
-  }
-
-  private markDirty(): void {
-    this.saveVersion += 1;
-    this.dirty = true;
   }
 
   private collectNearbyShortStats(
@@ -171,6 +204,18 @@ export class HistoryStore {
       if (!fs.existsSync(this.filePath)) return;
       const raw = fs.readFileSync(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedHistory>;
+      this.file.replay(parsed, (delta) => {
+        const nodes = (parsed.nodes ??= {});
+        for (const nodeId of delta.removed) delete nodes[nodeId];
+        for (const [nodeId, series] of Object.entries(delta.nodes)) {
+          const prev = nodes[nodeId];
+          nodes[nodeId] = {
+            short: applySeriesDelta(prev?.short ?? [], series.short),
+            long: applySeriesDelta(prev?.long ?? [], series.long),
+          };
+        }
+        parsed.fleet = applySeriesDelta(parsed.fleet ?? [], delta.fleet);
+      });
       const now = Date.now();
       let modified = false;
       const decodeSpikeTs: number[] = [];
@@ -292,67 +337,82 @@ export class HistoryStore {
       }
 
       if (modified) {
-        this.markDirty();
+        this.file.markDirty();
       }
     } catch (err) {
       console.error("[historyStore] Failed to load history.json:", err);
     }
   }
 
-  private buildSerializedPayload(): string {
-    const nodesObj: PersistedHistory["nodes"] = {};
-    for (const [nodeId, series] of this.nodes.entries()) {
-      // Persist last 600 short points (~25m) + full 24h long points to keep disk file light
-      nodesObj[nodeId] = {
-        short: series.short.slice(-600),
-        long: series.long.slice(),
-      };
-    }
-    const payload: PersistedHistory = {
-      savedAt: Date.now(),
-      nodes: nodesObj,
-      fleet: this.fleet.slice(-FLEET_MAX_POINTS),
-    };
-    return JSON.stringify(payload);
+  private takeChanges(): HistoryChanges {
+    const taken = this.changes;
+    this.changes = { removed: new Set(), nodes: new Map(), fleet: 0 };
+    return taken;
   }
 
-  /**
-   * Async atomic write serialized through a promise queue (zero sync disk I/O blocking the event loop).
-   * Preserves `dirty = true` on write failure so subsequent flushes retry cleanly.
-   */
+  private restoreChanges(older: HistoryChanges): void {
+    const newer = this.changes;
+    for (const [nodeId, added] of newer.nodes) {
+      const before = older.nodes.get(nodeId);
+      // Removed and re-added since: the older counts describe a series that is gone.
+      if (before && !newer.removed.has(nodeId)) {
+        before.short += added.short;
+        before.long += added.long;
+      } else {
+        older.nodes.set(nodeId, added);
+      }
+    }
+    for (const nodeId of newer.removed) {
+      older.removed.add(nodeId);
+      if (!newer.nodes.has(nodeId)) older.nodes.delete(nodeId);
+    }
+    older.fleet += newer.fleet;
+    this.changes = older;
+  }
+
+  private encodeChanges(changes: HistoryChanges): HistoryDelta | null {
+    if (changes.removed.size === 0 && changes.nodes.size === 0 && changes.fleet === 0) return null;
+    const nodes: HistoryDelta["nodes"] = {};
+    for (const [nodeId, added] of changes.nodes) {
+      const series = this.nodes.get(nodeId)!;
+      nodes[nodeId] = {
+        short: seriesDelta(series.short, added.short, SHORT_PERSISTED_POINTS),
+        long: seriesDelta(series.long, added.long, LONG_MAX_POINTS),
+      };
+    }
+    return {
+      removed: Array.from(changes.removed),
+      nodes,
+      fleet: seriesDelta(this.fleet, changes.fleet, FLEET_MAX_POINTS),
+    };
+  }
+
+  private *snapshotChunks(): Iterable<string> {
+    // Journal entries count points, so every series must be frozen at one instant. Points are
+    // never modified once stored, which makes shallow copies enough.
+    const nodes = Array.from(this.nodes, ([nodeId, series]) => ({
+      nodeId,
+      series: { short: series.short.slice(-SHORT_PERSISTED_POINTS), long: series.long.slice() },
+    }));
+    const fleet = this.fleet.slice();
+    yield `"savedAt":${Date.now()},"nodes":{`;
+    let sep = "";
+    for (const { nodeId, series } of nodes) {
+      yield `${sep}${JSON.stringify(nodeId)}:${JSON.stringify(series)}`;
+      sep = ",";
+    }
+    yield `},"fleet":${JSON.stringify(fleet)}`;
+  }
+
   save(): Promise<void> {
-    if (this.readOnly) return Promise.resolve();
-    const targetVersion = this.saveVersion;
-    const serialized = this.buildSerializedPayload();
-    const seq = ++this.saveSeq;
-    const tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
-
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await fsp.mkdir(path.dirname(this.filePath), { recursive: true });
-          await fsp.writeFile(tmp, serialized, "utf8");
-          await fsp.rename(tmp, this.filePath);
-          if (targetVersion > this.savedVersion) {
-            this.savedVersion = targetVersion;
-          }
-          if (this.savedVersion >= this.saveVersion) {
-            this.dirty = false;
-          }
-        } catch (err) {
-          this.dirty = true;
-          await fsp.unlink(tmp).catch(() => undefined);
-          console.error("[historyStore] Failed to save history.json:", err);
-        }
-      });
-
-    return this.writeQueue;
+    return this.readOnly ? Promise.resolve() : this.file.save();
   }
 
   removeNode(nodeId: string): void {
     if (this.nodes.delete(nodeId)) {
-      this.markDirty();
+      this.changes.removed.add(nodeId);
+      this.changes.nodes.delete(nodeId);
+      this.file.markDirty();
     }
   }
 
@@ -364,7 +424,14 @@ export class HistoryStore {
       this.nodes.set(nodeId, series);
     }
 
+    let added = this.changes.nodes.get(nodeId);
+    if (!added) {
+      added = { short: 0, long: 0 };
+      this.changes.nodes.set(nodeId, added);
+    }
+
     series.short.push(sanitized);
+    added.short += 1;
     const shortCutoff = sanitized.ts - SHORT_WINDOW_MS;
     while (
       series.short.length > SHORT_MAX_POINTS ||
@@ -376,6 +443,7 @@ export class HistoryStore {
     const bucketTs = Math.floor(sanitized.ts / LONG_BUCKET_MS) * LONG_BUCKET_MS;
     if (bucketTs > series.lastLongBucketTs) {
       series.long.push({ ...sanitized, ts: bucketTs });
+      added.long += 1;
       series.lastLongBucketTs = bucketTs;
       const longCutoff = sanitized.ts - LONG_WINDOW_MS;
       while (
@@ -386,7 +454,7 @@ export class HistoryStore {
       }
     }
 
-    this.markDirty();
+    this.file.markDirty();
   }
 
   pushFleetPoint(point: FleetHistoryPoint, activeNodeCount?: number): void {
@@ -408,10 +476,11 @@ export class HistoryStore {
       ),
     };
     this.fleet.push(sanitized);
+    this.changes.fleet += 1;
     if (this.fleet.length > FLEET_MAX_POINTS) {
       this.fleet.shift();
     }
-    this.markDirty();
+    this.file.markDirty();
   }
 
   getRecentNodeHistory(nodeId: string, count = 60): HistoryPoint[] {
@@ -439,7 +508,7 @@ export class HistoryStore {
   }
 
   isDirty(): boolean {
-    return this.dirty;
+    return this.file.isDirty();
   }
 
   async dispose(timeoutMs = 3000): Promise<boolean> {
@@ -448,16 +517,6 @@ export class HistoryStore {
       this.persistTimer = null;
     }
     if (this.readOnly) return true;
-    const pending = this.dirty ? this.save() : this.writeQueue;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      pending.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    return !this.dirty;
+    return this.file.close(timeoutMs);
   }
 }

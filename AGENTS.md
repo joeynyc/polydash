@@ -35,7 +35,7 @@ Human contributors are welcome to open lightweight or draft PRs anytime (CI runs
 | **Telemetry Transport** | **Zero-sudo SSH multiplexing** (`ControlMaster` / `ControlPersist`) for remote Linux and macOS nodes, direct **local execution** (`connection: "local"`, `isLocal: true`) for the host running `polydash`, and read-only **HTTP API polling** (`connection: "http"`) for LuceBox inference appliances. |
 | **Node Inventory** | `config/nodes.json` (**gitignored** private local inventory — copy from [`config/nodes.example.json`](./config/nodes.example.json), edit directly, or manage via the Web UI / `/api/nodes`). If absent on first run, `polydash` starts cleanly with an empty fleet. |
 | **Demo Mode** | Set `POLYDASH_DEMO=1` (`POLYDASH_DEMO=1 npm start`) to boot a deterministic synthetic 6-node cluster with live-ticking telemetry and zero SSH configuration. |
-| **Persistent Runtime State** | `config/history.json` (24h rolling time-series), `config/tokens.json` (cumulative per-node/engine/model token totals), and `config/activity.json` (cluster event log). All three are gitignored and created automatically. |
+| **Persistent Runtime State** | `config/history.json` (24h rolling time-series), `config/tokens.json` (cumulative per-node/engine/model token totals), and `config/activity.json` (cluster event log). All three are gitignored and created automatically. While the server runs, recent changes to `history.json`, `energy.json`, and `comparisons.json` live in a matching `<file>.journal.<id>`; a clean stop folds them back into the plain file, so stop the server before copying or restoring these files. |
 
 ---
 

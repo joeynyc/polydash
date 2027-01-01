@@ -56,7 +56,7 @@ function isForbiddenPrivateStatePath(rel: string): boolean {
   if (FORBIDDEN_TRACKED_PRIVATE_PATHS.has(rel)) return true;
   if (rel.startsWith('.env') && rel !== '.env.example') return true;
   if (/\.(?:pem|key)$/i.test(rel)) return true;
-  if (/^config\/.*\.(?:corrupt\.[^/]+|bak|tmp(?:\.[^/]+)?)$/.test(rel)) return true;
+  if (/^config\/.*\.(?:corrupt\.[^/]+|journal\.[^/]+|bak|tmp(?:\.[^/]+)?)$/.test(rel)) return true;
   return false;
 }
 
@@ -2136,7 +2136,7 @@ test('license, package manifests, .gitignore, tsconfig.tests.json, and nodes.exa
   assert.equal(webLock.packages?.['']?.name, 'polydash-web');
 
   const gitignore = fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8');
-  for (const required of ['config/nodes.json', 'config/pricing-cache.json', 'config/*.tmp.*', 'config/*.bak', 'config/*.corrupt.*', '.env', '*.pem', '*.key', 'coverage/']) {
+  for (const required of ['config/nodes.json', 'config/pricing-cache.json', 'config/*.journal.*', 'config/*.tmp.*', 'config/*.bak', 'config/*.corrupt.*', '.env', '*.pem', '*.key', 'coverage/']) {
     assert.ok(gitignore.includes(required), `.gitignore must include ${required}`);
   }
 
@@ -2181,6 +2181,7 @@ test('generic PII/secret hygiene scan covers the actual release manifest includi
     '.env',
     '.env.local',
     'config/nodes.json.corrupt.1234',
+    'config/history.json.journal.0123456789abcdef',
   ]) {
     assert.equal(isForbiddenPrivateStatePath(forbidden), true, `${forbidden} must be flagged as forbidden private state`);
   }
@@ -2454,6 +2455,7 @@ test('.dockerignore and tracked-path hygiene exclude all private config state, e
     '.env.*',
     '*.pem',
     '*.key',
+    'config/*.journal.*',
     'config/*.tmp',
     'config/*.tmp.*',
     'config/*.bak',

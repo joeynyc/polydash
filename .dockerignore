@@ -20,6 +20,7 @@ config/energy.json
 config/comparisons.json
 config/power-calibration.json
 config/achievements.json
+config/*.journal.*
 config/*.tmp
 config/*.tmp.*
 config/*.bak
