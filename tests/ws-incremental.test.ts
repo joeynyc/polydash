@@ -84,13 +84,13 @@ class MockWsSocket implements WsClientSocket {
   pendingCallbacks: Array<(err?: Error) => void> = [];
   deferCallbacks = false;
 
-  send(data: string, cb?: (err?: Error) => void): void {
+  send(data: Buffer, _options: unknown, cb?: (err?: Error) => void): void {
     if (this.throwOnSend) {
       const err = this.throwOnSend;
       this.throwOnSend = null;
       throw err;
     }
-    this.sent.push(data);
+    this.sent.push(data.toString());
     if (!cb) return;
     if (this.nextSendError) {
       const err = this.nextSendError;
@@ -678,7 +678,7 @@ test('WS protocol v3 opt-in URL builder, parser, and envelope validators', () =>
   assert.equal(parseWsProtocolVersion('/ws'), 1);
   assert.equal(parseWsProtocolVersion('/ws?ticket=tok123'), 1);
   assert.equal(parseWsProtocolVersion('/ws?protocol=1'), 1);
-  assert.equal(parseWsProtocolVersion('/ws?protocol=2'), 1, 'retired protocol 2 gets full frames');
+  assert.equal(parseWsProtocolVersion('/ws?protocol=2'), 2);
   assert.equal(parseWsProtocolVersion('/ws?protocol=4'), 1);
   assert.equal(parseWsProtocolVersion('/ws?protocol=3'), WS_INCREMENTAL_PROTOCOL_VERSION);
   assert.equal(parseWsProtocolVersion('/ws?ticket=tok123&protocol=3'), 3);
@@ -1891,6 +1891,142 @@ test('Patch matches the JSON round trip of the next snapshot and keeps unchanged
   send(again, prev);
 });
 
+test('Seeded random snapshots: every delta passes the self-check, and later changes to a published snapshot do no harm', () => {
+  let seed = 20270101;
+  const int = (max: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * max);
+  };
+  const keys = ['a', 'b', 'id', 'key', 'ts', 'x', 's', 'p', 'c', 'i', '0', '', 'constructor', '__proto__'];
+  const randomValue = (depth: number): unknown => {
+    switch (int(depth > 0 ? 10 : 6)) {
+      case 0: return null;
+      case 1: return undefined;
+      case 2: return [Number.NaN, Infinity, -0, 0][int(4)];
+      case 3: return int(5);
+      case 4: return ['', 'a', 'é'][int(3)];
+      case 5: return int(2) === 0;
+      case 6:
+      case 7: return Array.from({ length: int(6) }, () => randomValue(depth - 1));
+      default: {
+        const out = {};
+        for (let n = int(5); n > 0; n--) {
+          Object.defineProperty(out, keys[int(keys.length)], {
+            value: randomValue(depth - 1), enumerable: true, writable: true, configurable: true,
+          });
+        }
+        return out;
+      }
+    }
+  };
+  // Edits a random place below `value`: replace, remove, insert, duplicate or reorder
+  const mutate = (value: unknown): void => {
+    if (value === null || typeof value !== 'object') return;
+    const names = Object.keys(value);
+    if (names.length > 0 && int(3) > 0) {
+      const child = Object.getOwnPropertyDescriptor(value, names[int(names.length)])!.value;
+      if (child !== null && typeof child === 'object') return mutate(child);
+    }
+    if (Array.isArray(value)) {
+      const at = int(value.length + 1);
+      switch (int(5)) {
+        case 0: value.splice(at, 1); break;
+        case 1: value.splice(at, 0, randomValue(2)); break;
+        case 2: value.reverse(); break;
+        case 3: if (value.length > 0) value.push(structuredClone(value[int(value.length)])); break;
+        default: value.shift();
+      }
+    } else {
+      Object.defineProperty(value, keys[int(keys.length)], {
+        value: randomValue(3), enumerable: true, writable: true, configurable: true,
+      });
+    }
+  };
+  const freeze = (value: unknown): void => {
+    if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+    Object.freeze(value);
+    Object.values(value).forEach(freeze);
+  };
+
+  // Random data sits next to the validated fields, so every snapshot stays valid
+  let ids = ['n0', 'n1', 'n2', 'n3'];
+  const extra: Record<string, { v: unknown }> = {};
+  for (const slot of [...ids, 'root']) extra[slot] = { v: randomValue(4) };
+  const build = (tick: number): ClusterSnapshot => {
+    const ts = BASE_TS + tick * 2500;
+    const nodes = ids.map((id) => ({
+      ...makeNode(id, 'dgx-spark', ts, [makeHistoryPoint(ts), makeHistoryPoint(ts + 2500)]),
+      extra: structuredClone(extra[id]),
+    }));
+    return { ...makeSnapshot(ts, nodes, [makeFleetPoint(ts)]), root: structuredClone(extra.root) } as ClusterSnapshot;
+  };
+
+  let published: ClusterSnapshot = build(0);
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => published });
+  const ws = new MockWsSocket();
+  broadcaster.addClient(ws, 3);
+  let client = applyWsMessage(createInitialClusterStreamState(), ws.lastMessage(), BASE_TS).state;
+
+  for (let tick = 1; tick <= 500; tick++) {
+    // Wreck the snapshot the next delta is based on: nothing may read it any more
+    published.nodes.length = 0;
+    published.topology = null as never;
+    mutate((published as ClusterSnapshot & { root: unknown }).root);
+
+    for (let n = int(4); n > 0; n--) {
+      const slot = ['n0', 'n1', 'n2', 'n3', 'root'][int(5)];
+      if (int(4) === 0) ids = ids.length < 4 ? ['n3', 'n0', 'n2', 'n1'] : ids.slice(int(4)).reverse();
+      else mutate(extra[slot]);
+      // Duplicated items add up, so start over when a value gets large
+      if ((JSON.stringify(extra[slot])?.length ?? 0) > 4000) extra[slot] = { v: randomValue(4) };
+    }
+    published = build(tick);
+    const expected = JSON.parse(JSON.stringify(published));
+    freeze(client.wsStream); // the client must build new state, never edit what the UI holds
+
+    const stats = broadcaster.broadcastSnapshot(published);
+    assert.equal(stats.deltaSent, 1, `tick ${tick}: the delta must pass its own check`);
+    const res = applyWsMessage(client, ws.lastMessage(), BASE_TS + tick);
+    assert.equal(res.accepted, true, `tick ${tick}: ${res.rejectReason}`);
+    client = res.state;
+    assert.deepStrictEqual(client.visibleSnapshot, expected, `tick ${tick}`);
+  }
+
+  // A client joining after the published snapshot was changed still shares the same base
+  published.nodes.length = 0;
+  const late = new MockWsSocket();
+  broadcaster.addClient(late, 3);
+  const joined = applyWsMessage(createInitialClusterStreamState(), late.lastMessage(), BASE_TS).state;
+  assert.deepStrictEqual(joined.visibleSnapshot, client.visibleSnapshot);
+});
+
+test('A delta that would not reproduce the snapshot is never sent: clients get a full frame and deltas resume', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const at = (i: number, extra: object = {}): ClusterSnapshot =>
+    ({
+      ...makeSnapshot(
+        BASE_TS + i * 2500,
+        [makeNode('spark-1', 'dgx-spark', BASE_TS, [makeHistoryPoint(BASE_TS)])],
+        [makeFleetPoint(BASE_TS)],
+      ),
+      ...extra,
+    }) as ClusterSnapshot;
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => at(0) });
+  const ws = new MockWsSocket();
+  broadcaster.addClient(ws, 3);
+  // toJSON makes the wire value differ from the in-memory one, which the check must notice
+  const odd = at(1, { odd: new Date(BASE_TS) });
+  const types = [odd, at(2), at(3)].map((snap) => {
+    broadcaster.broadcastSnapshot(snap);
+    return (ws.lastMessage() as WsMessage).type;
+  });
+  assert.deepEqual(types, ['snapshot_full', 'snapshot_delta', 'snapshot_delta']);
+  assert.equal(warn.mock.callCount(), 1);
+  let client = createInitialClusterStreamState();
+  for (const raw of ws.sent) client = applyWsMessage(client, JSON.parse(raw), BASE_TS).state;
+  assert.deepStrictEqual(client.visibleSnapshot, at(3));
+});
+
 test('Clients survive a server upgrade or rollback: retired protocol=2 gets full frames, and v3 state accepts them', () => {
   const s1 = makeSnapshot(BASE_TS, [makeNode('spark-1', 'dgx-spark', BASE_TS, [makeHistoryPoint(BASE_TS)])], [makeFleetPoint(BASE_TS)]);
   const s2 = { ...s1, generatedAt: BASE_TS + 2500 };
@@ -1900,10 +2036,12 @@ test('Clients survive a server upgrade or rollback: retired protocol=2 gets full
   const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => s1 });
   const oldTab = new MockWsSocket();
   broadcaster.addClient(oldTab, parseWsProtocolVersion('/ws?protocol=2'));
-  broadcaster.broadcastSnapshot(s2);
+  // Every other tick is enough to stay inside that tab's stall limit
+  const sent = [s2, s2, s2, s2].map((s) => broadcaster.broadcastSnapshot(s).legacySent);
+  assert.equal(sent.join(''), '1010');
   assert.deepStrictEqual(
     oldTab.sent.map((raw) => JSON.parse(raw)),
-    [{ type: 'snapshot', data: s1 }, { type: 'snapshot', data: s2 }],
+    [s1, s2, s2].map((data) => ({ type: 'snapshot', data })),
   );
 
   // A v3 tab whose server was rolled back to one that only sends full frames
@@ -2052,9 +2190,9 @@ test('A full frame larger than the backlog limit does not cause a drop, and a st
   const ws = new MockWsSocket();
   ws.deferCallbacks = true;
   const send = ws.send.bind(ws);
-  ws.send = (data, cb) => {
-    send(data, cb);
-    ws.bufferedAmount += Buffer.byteLength(data);
+  ws.send = (data, options, cb) => {
+    send(data, options, cb);
+    ws.bufferedAmount += data.length;
   };
 
   broadcaster.addClient(ws, 3);

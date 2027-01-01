@@ -364,8 +364,8 @@ class MockWsSocket implements WsClientSocket {
   bufferedAmount = 0;
   sent: string[] = [];
 
-  send(data: string, cb?: (err?: Error) => void): void {
-    this.sent.push(data);
+  send(data: Buffer, _options: unknown, cb?: (err?: Error) => void): void {
+    this.sent.push(data.toString());
     cb?.();
   }
 

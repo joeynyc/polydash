@@ -934,7 +934,8 @@ export interface ClusterSnapshot {
 
 export const WS_INCREMENTAL_PROTOCOL_VERSION = 3 as const;
 
-export type WsProtocolVersion = 1 | typeof WS_INCREMENTAL_PROTOCOL_VERSION;
+/** `2` is retired: the server answers it with full snapshots for tabs left open across an upgrade. */
+export type WsProtocolVersion = 1 | 2 | typeof WS_INCREMENTAL_PROTOCOL_VERSION;
 
 /** One change inside a snapshot: `[value]` replaces it, an object or array patch edits it in place. */
 export type SnapshotPatch = [value: unknown] | ObjectPatch | ArrayPatch;

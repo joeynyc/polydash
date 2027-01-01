@@ -1765,8 +1765,8 @@ test("efficiency.ts, vendorFilter, DemoCluster, and WS v2: honest fit RMSE copy 
   const fakeSocket: WsClientSocket = {
     readyState: WS_OPEN_READY_STATE,
     bufferedAmount: 0,
-    send(data, cb) {
-      sentV2.push(data);
+    send(data, _options, cb) {
+      sentV2.push(data.toString());
       cb?.();
     },
   };

@@ -91,8 +91,8 @@ export function isValidUtcDateKey(val: unknown): val is string {
 /**
  * Parses the requested WebSocket protocol version from a request URL or query string.
  * Clients opt into incremental updates via `?protocol=3`.
- * Anything else gets protocol `1` full snapshots. That includes the retired
- * `?protocol=2`, whose clients also accept protocol `1` frames.
+ * Anything else gets protocol `1` full snapshots, which clients of the retired
+ * `?protocol=2` also accept.
  */
 export function parseWsProtocolVersion(
   urlOrQuery: string | undefined | null,
@@ -115,10 +115,11 @@ export function parseWsProtocolVersion(
       return 1;
     }
     const params = new URLSearchParams(query);
-    if (params.get(WS_PROTOCOL_QUERY_PARAM)?.trim() === String(WS_INCREMENTAL_PROTOCOL_VERSION)) {
+    const requested = params.get(WS_PROTOCOL_QUERY_PARAM)?.trim();
+    if (requested === String(WS_INCREMENTAL_PROTOCOL_VERSION)) {
       return WS_INCREMENTAL_PROTOCOL_VERSION;
     }
-    return 1;
+    return requested === "2" ? 2 : 1;
   } catch {
     return 1;
   }
@@ -376,7 +377,7 @@ function itemKey(item: unknown): string | number | undefined {
 
 /** Returns `undefined` when the values are equal. */
 function diffValue(a: unknown, b: unknown): SnapshotPatch | undefined {
-  if (Object.is(a, b)) return undefined;
+  if (a === b) return undefined;
   if (
     a === null ||
     b === null ||
@@ -507,13 +508,50 @@ function diffArray(
 
 /**
  * Computes the recursive patch that turns `prev` into `next`, as seen after a
- * JSON round trip. Neither snapshot may be mutated once it has been published.
+ * JSON round trip.
  */
 export function diffClusterSnapshot(
   prev: ClusterSnapshot,
   next: ClusterSnapshot,
 ): ClusterSnapshotDelta {
   return (diffValue(prev, next) ?? {}) as ClusterSnapshotDelta;
+}
+
+/**
+ * True when `json` is what `source` becomes after a JSON round trip. Written without
+ * any of the diff or patch code, because it is the check on that code.
+ */
+export function isJsonRoundTripOf(json: unknown, source: unknown): boolean {
+  if (json === source) return true;
+  if (typeof source === "number") {
+    return json === null && !Number.isFinite(source);
+  }
+  if (
+    json === null ||
+    source === null ||
+    typeof json !== "object" ||
+    typeof source !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(source)) {
+    if (!Array.isArray(json) || json.length !== source.length) return false;
+    for (let i = 0; i < source.length; i++) {
+      if (!isJsonRoundTripOf(json[i], source[i] ?? null)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(json) || !isPlainObject(source)) return false;
+  const wire = json as Record<string, unknown>;
+  let keys = 0;
+  for (const key of Object.keys(source)) {
+    if (source[key] === undefined) continue;
+    keys += 1;
+    if (!hasOwn.call(wire, key) || !isJsonRoundTripOf(wire[key], source[key])) {
+      return false;
+    }
+  }
+  return keys === Object.keys(wire).length;
 }
 
 function assertOnlyKeys(

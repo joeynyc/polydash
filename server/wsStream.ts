@@ -8,9 +8,11 @@ import {
   type WsResyncRequestMessage,
 } from "../shared/types.ts";
 import {
+  applyClusterSnapshotDelta,
   createWsSnapshotDeltaMessage,
   createWsSnapshotFullMessage,
   diffClusterSnapshot,
+  isJsonRoundTripOf,
 } from "../shared/wsDelta.ts";
 
 export const WS_OPEN_READY_STATE = 1;
@@ -19,7 +21,11 @@ export const DEFAULT_WS_MAX_BUFFERED_BYTES = 512 * 1024;
 export interface WsClientSocket {
   readonly readyState: number;
   readonly bufferedAmount: number;
-  send(data: string, cb?: (err?: Error) => void): void;
+  send(
+    data: Buffer,
+    options: { binary: false },
+    cb: (err?: Error) => void,
+  ): void;
 }
 
 export interface WsSnapshotBroadcasterOptions<
@@ -73,9 +79,9 @@ interface InternalClientState {
   resyncWindowMs: number[];
 }
 
-interface SerializedFrame {
-  payload: string;
-  bytes: number;
+/** Encodes a message once, so every client shares the same bytes. */
+function encodeFrame(msg: WsMessage): Buffer {
+  return Buffer.from(JSON.stringify(msg));
 }
 
 /**
@@ -95,6 +101,10 @@ interface SerializedFrame {
  *   against its backlog limit. A full frame larger than the limit therefore cannot
  *   cause a drop by itself, and a stalled client never buffers more than one full
  *   frame, `maxBufferedBytes` of later frames, and the frame that crossed the limit.
+ * - Deltas are computed against `mirror`, the snapshot as clients hold it, which is built
+ *   only from sent JSON. Changing a snapshot after it was published cannot desync anyone.
+ *   Every delta is applied to the mirror and compared with the new snapshot before it is
+ *   sent; if they differ, clients get `snapshot_full` instead.
  */
 export class WsSnapshotBroadcaster<
   TSocket extends WsClientSocket = WsClientSocket,
@@ -110,7 +120,10 @@ export class WsSnapshotBroadcaster<
   private readonly clients = new Map<TSocket, InternalClientState>();
   private canonicalSeq = 0;
   private canonicalSnapshot: ClusterSnapshot | null = null;
-  private cachedCanonicalFull: SerializedFrame | null = null;
+  /** `snapshot_full` for `canonicalSeq`, once someone needed it. */
+  private canonicalFrame: Buffer | null = null;
+  /** What delta clients hold at `canonicalSeq`; null when no delta was sent for it. */
+  private mirror: ClusterSnapshot | null = null;
 
   constructor(options: WsSnapshotBroadcasterOptions<TSocket>) {
     this.getFallbackSnapshot = options.getFallbackSnapshot;
@@ -161,26 +174,43 @@ export class WsSnapshotBroadcaster<
     if (this.canonicalSnapshot === null) {
       this.canonicalSnapshot = this.getFallbackSnapshot();
       this.canonicalSeq = 1;
-      this.cachedCanonicalFull = null;
     }
     return this.canonicalSnapshot;
   }
 
-  private getOrSerializeCanonicalFull(): SerializedFrame {
-    if (this.cachedCanonicalFull === null) {
-      const snap = this.ensureCanonicalSeeded();
-      const payload = JSON.stringify(
+  private getCanonicalFrame(): Buffer {
+    if (this.canonicalFrame === null) {
+      const snap = this.mirror ?? this.ensureCanonicalSeeded();
+      this.canonicalFrame = encodeFrame(
         createWsSnapshotFullMessage(this.streamId, this.canonicalSeq, snap),
       );
-      this.cachedCanonicalFull = {
-        payload,
-        bytes: Buffer.byteLength(payload, "utf8"),
-      };
     }
-    return this.cachedCanonicalFull;
+    return this.canonicalFrame;
   }
 
-  private trySendRaw(ws: TSocket, payload: string): boolean {
+  /** Encodes the delta from `base` to the canonical snapshot, or null if it fails its check. */
+  private encodeCheckedDelta(
+    base: ClusterSnapshot,
+    snapshot: ClusterSnapshot,
+  ): Buffer | null {
+    const json = JSON.stringify(
+      createWsSnapshotDeltaMessage(
+        this.streamId,
+        this.canonicalSeq,
+        this.canonicalSeq - 1,
+        diffClusterSnapshot(base, snapshot),
+      ),
+    );
+    const applied = applyClusterSnapshotDelta(base, JSON.parse(json).data);
+    if (!applied.ok || !isJsonRoundTripOf(applied.snapshot, snapshot)) {
+      console.warn("[ws] Snapshot delta failed its check; sending full snapshots");
+      return null;
+    }
+    this.mirror = applied.snapshot;
+    return Buffer.from(json);
+  }
+
+  private trySendRaw(ws: TSocket, frame: Buffer): boolean {
     if (ws.readyState !== WS_OPEN_READY_STATE) return false;
     if (ws.bufferedAmount >= this.maxBufferedBytes) {
       // Drop frame for slow consumer to avoid unbounded memory growth
@@ -188,7 +218,7 @@ export class WsSnapshotBroadcaster<
     }
     let syncCallbackError = false;
     try {
-      ws.send(payload, (err) => {
+      ws.send(frame, { binary: false }, (err) => {
         if (err) {
           syncCallbackError = true;
           this.onSendError?.(err, ws);
@@ -204,15 +234,13 @@ export class WsSnapshotBroadcaster<
     return !syncCallbackError;
   }
 
-  /** Sends a stream frame. `fullBytes` is the frame size for `snapshot_full` and 0 for a delta. */
+  /** Sends a stream frame for `canonicalSeq`. */
   private trySendStream(
     ws: TSocket,
     state: InternalClientState,
-    payload: string,
-    targetSeq: number,
-    fullBytes: number,
+    frame: Buffer,
+    isFull: boolean,
   ): boolean {
-    const isFull = fullBytes > 0;
     if (ws.readyState !== WS_OPEN_READY_STATE) {
       state.needsFullSnapshot = true;
       state.syncedSeq = null;
@@ -230,15 +258,15 @@ export class WsSnapshotBroadcaster<
 
     const epoch = ++state.sendEpoch;
     let syncCallbackError = false;
-    state.syncedSeq = targetSeq;
+    state.syncedSeq = this.canonicalSeq;
     if (isFull) {
       state.needsFullSnapshot = false;
       state.lastFullSendEpoch = epoch;
-      state.fullBytesInFlight = fullBytes;
+      state.fullBytesInFlight = frame.length;
     }
 
     try {
-      ws.send(payload, (err) => {
+      ws.send(frame, { binary: false }, (err) => {
         if (isFull) state.fullBytesInFlight = 0;
         if (err) {
           syncCallbackError = true;
@@ -284,21 +312,14 @@ export class WsSnapshotBroadcaster<
     }
 
     if (protocol === WS_INCREMENTAL_PROTOCOL_VERSION) {
-      const full = this.getOrSerializeCanonicalFull();
-      return this.trySendStream(
-        ws,
-        state,
-        full.payload,
-        this.canonicalSeq,
-        full.bytes,
-      );
+      return this.trySendStream(ws, state, this.getCanonicalFrame(), true);
     }
 
     const initial: WsMessage = {
       type: "snapshot",
       data: this.getFallbackSnapshot(),
     };
-    return this.trySendRaw(ws, JSON.stringify(initial));
+    return this.trySendRaw(ws, encodeFrame(initial));
   }
 
   removeClient(ws: TSocket): void {
@@ -337,16 +358,9 @@ export class WsSnapshotBroadcaster<
       state.resyncWindowMs.push(now);
     }
 
-    const full = this.getOrSerializeCanonicalFull();
     state.needsFullSnapshot = true;
     state.syncedSeq = null;
-    return this.trySendStream(
-      ws,
-      state,
-      full.payload,
-      this.canonicalSeq,
-      full.bytes,
-    );
+    return this.trySendStream(ws, state, this.getCanonicalFrame(), true);
   }
 
   /**
@@ -354,13 +368,16 @@ export class WsSnapshotBroadcaster<
    * legacy full snapshots, incremental deltas, and recovery full snapshots.
    */
   broadcastSnapshot(snapshot: ClusterSnapshot): WsBroadcastStats {
-    const prevSnapshot = this.canonicalSnapshot;
+    const hadSnapshot = this.canonicalSnapshot !== null;
+    const prevFrame = this.canonicalFrame;
+    const prevMirror = this.mirror;
     const prevSeq = this.canonicalSeq;
     const nextSeq = prevSeq + 1;
 
     this.canonicalSeq = nextSeq;
     this.canonicalSnapshot = snapshot;
-    this.cachedCanonicalFull = null;
+    this.canonicalFrame = null;
+    this.mirror = null;
 
     let legacySent = 0;
     let legacyDropped = 0;
@@ -369,9 +386,9 @@ export class WsSnapshotBroadcaster<
     let fullRecoverySent = 0;
     let fullRecoveryDropped = 0;
 
-    let legacyPayload: string | null = null;
-    let deltaPayload: string | null = null;
-    let full: SerializedFrame | null = null;
+    let legacyFrame: Buffer | null = null;
+    let deltaFrame: Buffer | null | undefined;
+    let fullFrame: Buffer | null = null;
 
     if (this.clients.size > 0) {
       for (const [ws, state] of this.clients.entries()) {
@@ -379,14 +396,12 @@ export class WsSnapshotBroadcaster<
           continue;
         }
 
-        if (state.protocol === 1) {
-          if (legacyPayload === null) {
-            legacyPayload = JSON.stringify({
-              type: "snapshot",
-              data: snapshot,
-            } satisfies WsMessage);
-          }
-          if (this.trySendRaw(ws, legacyPayload)) {
+        if (state.protocol !== WS_INCREMENTAL_PROTOCOL_VERSION) {
+          // Open tabs of the retired protocol 2 get every other tick. Full frames are
+          // costly to compress, and those tabs allow at least 3.5 ticks between frames.
+          if (state.protocol === 2 && nextSeq % 2 === 0) continue;
+          legacyFrame ??= encodeFrame({ type: "snapshot", data: snapshot });
+          if (this.trySendRaw(ws, legacyFrame)) {
             legacySent += 1;
           } else {
             legacyDropped += 1;
@@ -394,33 +409,24 @@ export class WsSnapshotBroadcaster<
           continue;
         }
 
-        const canSendDelta =
-          prevSnapshot !== null &&
-          !state.needsFullSnapshot &&
-          state.syncedSeq === prevSeq;
+        const isSynced =
+          !state.needsFullSnapshot && state.syncedSeq === prevSeq;
+        if (isSynced && deltaFrame === undefined) {
+          // A client synced at `prevSeq` got that tick as a delta or as a full frame.
+          const base =
+            prevMirror ?? JSON.parse(prevFrame!.toString("utf8")).data;
+          deltaFrame = this.encodeCheckedDelta(base, snapshot);
+        }
 
-        if (canSendDelta) {
-          if (deltaPayload === null) {
-            const delta = diffClusterSnapshot(prevSnapshot, snapshot);
-            deltaPayload = JSON.stringify(
-              createWsSnapshotDeltaMessage(
-                this.streamId,
-                nextSeq,
-                prevSeq,
-                delta,
-              ),
-            );
-          }
-          if (this.trySendStream(ws, state, deltaPayload, nextSeq, 0)) {
+        if (isSynced && deltaFrame) {
+          if (this.trySendStream(ws, state, deltaFrame, false)) {
             deltaSent += 1;
           } else {
             deltaDropped += 1;
           }
         } else {
-          full ??= this.getOrSerializeCanonicalFull();
-          if (
-            this.trySendStream(ws, state, full.payload, nextSeq, full.bytes)
-          ) {
+          fullFrame ??= this.getCanonicalFrame();
+          if (this.trySendStream(ws, state, fullFrame, true)) {
             fullRecoverySent += 1;
           } else {
             fullRecoveryDropped += 1;
@@ -432,18 +438,16 @@ export class WsSnapshotBroadcaster<
     return {
       streamId: this.streamId,
       seq: nextSeq,
-      baseSeq: prevSnapshot !== null ? prevSeq : null,
+      baseSeq: hadSnapshot ? prevSeq : null,
       legacySent,
       legacyDropped,
       deltaSent,
       deltaDropped,
       fullRecoverySent,
       fullRecoveryDropped,
-      legacyBytes:
-        legacyPayload !== null ? Buffer.byteLength(legacyPayload, "utf8") : 0,
-      deltaBytes:
-        deltaPayload !== null ? Buffer.byteLength(deltaPayload, "utf8") : 0,
-      fullBytes: full?.bytes ?? 0,
+      legacyBytes: legacyFrame?.length ?? 0,
+      deltaBytes: deltaFrame?.length ?? 0,
+      fullBytes: fullFrame?.length ?? 0,
     };
   }
 
@@ -453,15 +457,12 @@ export class WsSnapshotBroadcaster<
    */
   broadcastActivity(event: ActivityEvent): { sent: number; dropped: number } {
     if (this.clients.size === 0) return { sent: 0, dropped: 0 };
-    const payload = JSON.stringify({
-      type: "activity",
-      data: event,
-    } satisfies WsMessage);
+    const frame = encodeFrame({ type: "activity", data: event });
     let sent = 0;
     let dropped = 0;
     for (const ws of this.clients.keys()) {
       if (!this.isAuthorized(ws)) continue;
-      if (this.trySendRaw(ws, payload)) {
+      if (this.trySendRaw(ws, frame)) {
         sent += 1;
       } else {
         dropped += 1;
@@ -472,10 +473,9 @@ export class WsSnapshotBroadcaster<
 
   sendPong(ws: TSocket, ts?: number): boolean {
     if (!this.isAuthorized(ws)) return false;
-    const payload = JSON.stringify({
-      type: "pong",
-      ts: ts ?? this.nowFn(),
-    } satisfies WsMessage);
-    return this.trySendRaw(ws, payload);
+    return this.trySendRaw(
+      ws,
+      encodeFrame({ type: "pong", ts: ts ?? this.nowFn() }),
+    );
   }
 }
