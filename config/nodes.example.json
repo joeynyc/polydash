@@ -1,0 +1,102 @@
+{
+  "pollIntervalMs": 2500,
+  "nodes": [
+    {
+      "id": "spark-1",
+      "name": "DGX Spark 1",
+      "platform": "dgx-spark",
+      "host": "spark-1",
+      "connection": "ssh",
+      "sshUser": "ops",
+      "sshPort": 22,
+      "lanIp": "192.0.2.11",
+      "tailscaleIp": "100.64.0.11",
+      "ringIp": "10.10.0.11",
+      "enabled": false,
+      "order": 0,
+      "tags": ["dgx", "blackwell", "roce"],
+      "extraPorts": [8000],
+      "ignoredPorts": [],
+      "notes": "Example DGX Spark node (copy to config/nodes.json, replace host/IPs, and set enabled: true)."
+    },
+    {
+      "id": "spark-2",
+      "name": "DGX Spark 2",
+      "platform": "dgx-spark",
+      "host": "spark-2",
+      "connection": "ssh",
+      "sshUser": "ops",
+      "sshPort": 22,
+      "lanIp": "192.0.2.12",
+      "tailscaleIp": "100.64.0.12",
+      "ringIp": "10.10.0.12",
+      "enabled": false,
+      "order": 1,
+      "tags": ["dgx", "blackwell", "roce"],
+      "extraPorts": [8000],
+      "ignoredPorts": []
+    },
+    {
+      "id": "gpu-workstation-1",
+      "name": "Linux GPU Workstation",
+      "platform": "linux-gpu",
+      "host": "192.0.2.21",
+      "connection": "ssh",
+      "sshUser": "ops",
+      "enabled": false,
+      "order": 2,
+      "tags": ["cuda", "linux"],
+      "llmPorts": [8000, 11434]
+    },
+    {
+      "id": "studio-1",
+      "name": "Mac Studio 1",
+      "platform": "apple-silicon",
+      "host": "studio-1",
+      "connection": "ssh",
+      "lanIp": "192.0.2.31",
+      "tailscaleIp": "100.64.0.31",
+      "enabled": false,
+      "order": 3,
+      "tags": ["apple-silicon", "mlx", "tb5"],
+      "extraPorts": [8080]
+    },
+    {
+      "id": "local-mac",
+      "name": "Local Mac",
+      "platform": "apple-silicon",
+      "host": "localhost",
+      "connection": "local",
+      "isLocal": true,
+      "enabled": false,
+      "order": 4,
+      "tags": ["apple-silicon", "local"],
+      "notes": "Use connection: ssh instead of local when running polydash inside Docker or Apple Container."
+    },
+    {
+      "id": "lucebox-1",
+      "name": "LuceBox 1",
+      "platform": "lucebox",
+      "host": "192.0.2.50",
+      "connection": "http",
+      "lanIp": "192.0.2.50",
+      "apiPort": 8081,
+      "webUiPort": 7744,
+      "enabled": false,
+      "order": 5,
+      "tags": ["lucebox", "appliance", "http"],
+      "notes": "Example LuceBox HTTP appliance (set apiKey in config/nodes.json or via Web UI; apiKey is redacted from GET /api/config)."
+    }
+  ],
+  "powerMeters": [
+    {
+      "id": "dgx-cluster-plug",
+      "name": "DGX Cluster Wall Plug",
+      "type": "meross-lan",
+      "host": "192.0.2.46",
+      "nodeIds": ["spark-1", "spark-2"],
+      "enabled": false,
+      "notes": "Example external wall power meter (supports meross-lan, shelly-gen2, tasmota, home-assistant, http-json; run 'node scripts/meross-key.mjs' to fetch a Meross local key)."
+    }
+  ]
+}

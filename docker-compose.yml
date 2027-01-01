@@ -1,0 +1,57 @@
+services:
+  polydash:
+    build: .
+    image: polydash:latest
+    container_name: polydash
+    restart: unless-stopped
+    # Publishes on loopback (127.0.0.1) by default for safety.
+    # For explicit LAN exposure, set PUBLISH_HOST=0.0.0.0 alongside POLYDASH_TOKEN
+    # (and optionally POLYDASH_AUTH_READ=1 with POLYDASH_READ_TOKEN or POLYDASH_TOKEN).
+    ports:
+      - "${PUBLISH_HOST:-127.0.0.1}:${PORT:-5555}:5555"
+    environment:
+      NODE_ENV: production
+      BIND_HOST: 0.0.0.0
+      PORT: 5555
+      POLYDASH_TOKEN: ${POLYDASH_TOKEN:-}
+      POLYDASH_READ_TOKEN: ${POLYDASH_READ_TOKEN:-}
+      POLYDASH_AUTH_READ: ${POLYDASH_AUTH_READ:-}
+      POLYDASH_PUBLIC_URL: ${POLYDASH_PUBLIC_URL:-}
+      POLYDASH_ALLOWED_ORIGINS: ${POLYDASH_ALLOWED_ORIGINS:-}
+      POLYDASH_TRUST_PROXY: ${POLYDASH_TRUST_PROXY:-}
+      POLYDASH_OPENROUTER_PRICING: ${POLYDASH_OPENROUTER_PRICING:-}
+      POLYDASH_SSH_STAGE_ROOT: /run/polydash-ssh
+      POLYDASH_REQUIRE_TMPFS_STAGING: "1"
+    # Stage SSH credentials purely in RAM so private keys never persist in the container layer
+    tmpfs:
+      - /run/polydash-ssh:rw,noexec,nosuid,nodev,size=16m,mode=0700
+    volumes:
+      - ./config:/app/config
+      - ${SSH_DIR:-~/.ssh}:/mnt/ssh:ro
+      # Optional: uncomment on macOS if ~/.ssh/config references NVIDIA Sync's nvsync.key
+      # - "${HOME}/Library/Application Support/NVIDIA/Sync/config:/mnt/nvsync:ro"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # Isolated synthetic demo service (zero private ./config or ~/.ssh mounts).
+  # Launch with: docker compose --profile demo up -d --build polydash-demo
+  polydash-demo:
+    profiles: ["demo"]
+    build: .
+    image: polydash:latest
+    container_name: polydash-demo
+    restart: unless-stopped
+    ports:
+      - "${PUBLISH_HOST:-127.0.0.1}:${PORT:-5555}:5555"
+    environment:
+      NODE_ENV: production
+      BIND_HOST: 0.0.0.0
+      PORT: 5555
+      POLYDASH_DEMO: "1"
+      POLYDASH_TOKEN: ${POLYDASH_TOKEN:-}
+      POLYDASH_READ_TOKEN: ${POLYDASH_READ_TOKEN:-}
+      POLYDASH_AUTH_READ: ${POLYDASH_AUTH_READ:-}
+      POLYDASH_PUBLIC_URL: ${POLYDASH_PUBLIC_URL:-}
+      POLYDASH_ALLOWED_ORIGINS: ${POLYDASH_ALLOWED_ORIGINS:-}
+      POLYDASH_TRUST_PROXY: ${POLYDASH_TRUST_PROXY:-}
+      POLYDASH_OPENROUTER_PRICING: ${POLYDASH_OPENROUTER_PRICING:-}

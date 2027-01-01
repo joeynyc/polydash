@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Hygiene & Tests
+    runs-on: ubuntu-latest
+    env:
+      POLYDASH_OPENROUTER_PRICING: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Check diff hygiene
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            git diff --check "${PR_BASE_SHA}...HEAD"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git diff --check "${PUSH_BEFORE_SHA}..HEAD"
+          else
+            EMPTY_TREE=$(git hash-object -t tree --stdin </dev/null)
+            git diff --check "${EMPTY_TREE}..HEAD"
+          fi
+
+      - name: Check Docker deploy script syntax
+        run: bash -n scripts/deploy-docker.sh
+
+      - name: Check Apple Container deploy script syntax
+        run: bash -n scripts/deploy-apple-container.sh
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck and build
+        run: npm run build
+
+      - name: Run test suite
+        run: |
+          node --test \
+            --test-concurrency=2 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/ci-test-results.tap" \
+            tests/*.test.ts
+
+      - name: Enforce zero skipped tests and loopback security coverage
+        run: node scripts/verify-ci-tap.mjs "$RUNNER_TEMP/ci-test-results.tap"

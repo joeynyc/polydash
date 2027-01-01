@@ -1,0 +1,41 @@
+# Dependencies & build outputs
+node_modules/
+web/node_modules/
+web/dist/
+dist/
+coverage/
+
+# Git & editor metadata
+.git/
+.gitignore
+.DS_Store
+
+# Persistent runtime state & local host inventory (mounted at runtime via /app/config)
+config/nodes.json
+config/history.json
+config/tokens.json
+config/activity.json
+config/pricing-cache.json
+config/energy.json
+config/comparisons.json
+config/power-calibration.json
+config/achievements.json
+config/*.tmp
+config/*.tmp.*
+config/*.bak
+config/*.corrupt.*
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs, caches, tests, screenshots & tooling artifacts
+*.log
+*.tsbuildinfo
+web/*.tsbuildinfo
+.playwright-cli/
+docs/screenshots/
+tests/

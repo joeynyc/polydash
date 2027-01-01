@@ -1,0 +1,33 @@
+node_modules/
+dist/
+web/dist/
+web/node_modules/
+coverage/
+.DS_Store
+*.log
+*.tsbuildinfo
+
+# Private host inventory & persistent runtime state
+config/nodes.json
+config/history.json
+config/tokens.json
+config/activity.json
+config/pricing-cache.json
+config/energy.json
+config/comparisons.json
+config/power-calibration.json
+config/achievements.json
+config/*.tmp
+config/*.tmp.*
+config/*.bak
+config/*.corrupt.*
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Tooling scratch artifacts
+.playwright-cli/

@@ -1,0 +1,41 @@
+{
+  "name": "polydash",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "Devocracy srl",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/localarena/polydash.git"
+  },
+  "homepage": "https://github.com/localarena/polydash#readme",
+  "bugs": {
+    "url": "https://github.com/localarena/polydash/issues"
+  },
+  "scripts": {
+    "dev": "node --watch server/index.ts",
+    "start": "node server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "typecheck:tests": "tsc -p tsconfig.tests.json --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run typecheck && npm run typecheck:tests && npm run build:web",
+    "version:bump": "node scripts/bump-version.mjs"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.14.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  }
+}
