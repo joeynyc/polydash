@@ -54,6 +54,7 @@ import {
   formatCalibrationFitStats,
   summarizePowerCoverage,
 } from '@/lib/efficiency';
+import { createContentKeeper, createDerivedList } from '@/lib/contentCache';
 import {
   DASH,
   engineLabel,
@@ -104,14 +105,16 @@ function parseUtcDateKeyMs(dateKey: string): number {
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
+const shortUtcDateFormat = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  timeZone: 'UTC',
+});
+
 function fmtShortUtcDate(dateKey: string): string {
   const ms = parseUtcDateKeyMs(dateKey);
   if (!Number.isFinite(ms)) return dateKey;
-  return new Date(ms).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-  });
+  return shortUtcDateFormat.format(ms);
 }
 
 const MAX_FLEET_PEAK_MULTIPLIER = 64;
@@ -211,7 +214,7 @@ function normalizeConservedCounts(entry: {
 function buildWindowBuckets(
   dailyHistory: readonly DailyTokenBucket[],
   range: TokenTimeRange,
-  nowMs: number,
+  todayStartMs: number,
 ): DailyTokenBucket[] {
   const byDate = new Map<string, DailyTokenBucket>();
   for (const b of dailyHistory) {
@@ -219,9 +222,6 @@ function buildWindowBuckets(
       byDate.set(b.date, b);
     }
   }
-
-  const todayKey = toUtcDateKey(nowMs);
-  const todayStartMs = parseUtcDateKeyMs(todayKey);
 
   if (range === '7d' || range === '30d') {
     const days = range === '7d' ? 7 : 30;
@@ -265,16 +265,19 @@ type SortKey =
 
 type SortDir = 'asc' | 'desc';
 
-interface EnrichedTokenRow extends TokenTotalRow {
+interface TokenRowInput extends TokenTotalRow {
+  /** Populated in 7d/30d daily-rollup mode. */
+  activeDays?: number;
+  lastActiveDate?: string;
+}
+
+interface EnrichedTokenRow extends TokenRowInput {
   totalTokens: number;
   uncachedPromptTokens: number;
   effectiveCachedTokens: number;
   effectivePromptDenom: number;
   cacheHitPct: number | null;
   cost: TokenRowCostEstimate;
-  /** Populated in 7d/30d daily-rollup mode. */
-  activeDays?: number;
-  lastActiveDate?: string;
 }
 
 interface UsedRateSummary {
@@ -433,8 +436,12 @@ function PricingSourceBadge({ badge }: { badge: PricingSourceBadgeInfo }) {
   );
 }
 
+function tokenRowKey(row: TokenRowInput): string {
+  return row.key;
+}
+
 function enrichRow(
-  row: TokenTotalRow,
+  row: TokenRowInput,
   pricingRates?: PricingRateOverrides,
 ): EnrichedTokenRow {
   const cost = estimateTokenRowCost(row, pricingRates);
@@ -500,6 +507,21 @@ function fmtStackedTooltip(
   ].join('\n');
 }
 
+/** Smallest bar move, in percent of its track, worth animating: well under one pixel at any bar size. */
+const MIN_ANIMATED_MOVE_PCT = 0.05;
+
+/**
+ * False when a bar's latest size change is too small to see. Totals drift on every update, and
+ * animating an invisible change makes the browser redo layout for each frame of the transition.
+ */
+function useIsVisibleMove(sizePct: number): boolean {
+  const [move, setMove] = useState({ sizePct, visible: true });
+  if (Object.is(move.sizePct, sizePct)) return move.visible;
+  const visible = Math.abs(sizePct - move.sizePct) >= MIN_ANIMATED_MOVE_PCT;
+  setMove({ sizePct, visible });
+  return visible;
+}
+
 function StackedTokenBar({
   output,
   uncachedPrompt,
@@ -518,6 +540,7 @@ function StackedTokenBar({
   height?: string;
 }) {
   const barWidthPct = scaleMax > 0 ? Math.max(total > 0 ? 1.5 : 0, (total / scaleMax) * 100) : 0;
+  const isVisibleMove = useIsVisibleMove(barWidthPct);
   const sum = output + uncachedPrompt + cached;
   const denom = sum > 0 ? sum : 1;
   const outPct = (output / denom) * 100;
@@ -532,7 +555,7 @@ function StackedTokenBar({
     >
       {barWidthPct > 0 && (
         <div
-          className="flex h-full overflow-hidden rounded-full transition-[width] duration-300"
+          className={`flex h-full overflow-hidden rounded-full ${isVisibleMove ? 'transition-[width] duration-300' : ''}`}
           style={{ width: `${Math.min(100, barWidthPct)}%` }}
         >
           {outPct > 0 && (
@@ -598,7 +621,9 @@ export function TokensPage() {
   } | null>(null);
 
   const pricingState = snapshot?.pricingState;
-  const pricingRates = pricingState?.rates;
+  // Each WS frame carries a fresh copy of the same rates; only a real price change may invalidate pricing.
+  const [keepRates] = useState(() => createContentKeeper<PricingRateOverrides | undefined>());
+  const pricingRates = keepRates(pricingState?.rates);
   const pricingBadge = useMemo(
     () => formatPricingSourceBadge(pricingState),
     [pricingState],
@@ -709,6 +734,7 @@ export function TokensPage() {
   };
 
   const nowMs = snapshot?.generatedAt ?? Date.now();
+  const todayStartMs = Math.floor(nowMs / DAY_MS) * DAY_MS;
   const dailyHistory = useMemo<DailyTokenBucket[]>(
     () => snapshot?.tokenSummary?.dailyHistory ?? [],
     [snapshot?.tokenSummary?.dailyHistory],
@@ -716,18 +742,20 @@ export function TokensPage() {
 
   // Contiguous UTC daily buckets for the selected range (7d, 30d, or up to 90d for All Time chart)
   const chartBuckets = useMemo<DailyTokenBucket[]>(
-    () => buildWindowBuckets(dailyHistory, effectiveRange, nowMs),
-    [dailyHistory, effectiveRange, nowMs],
+    () => buildWindowBuckets(dailyHistory, effectiveRange, todayStartMs),
+    [dailyHistory, effectiveRange, todayStartMs],
   );
 
   // All-time enriched rows (node x engine x model)
-  const lifetimeRows = useMemo<EnrichedTokenRow[]>(() => {
-    if (!snapshot) return [];
-    return snapshot.tokenTotals.map((row) => enrichRow(row, pricingRates));
-  }, [snapshot, pricingRates]);
+  const [enrichLifetimeRows] = useState(() => createDerivedList(tokenRowKey, enrichRow));
+  const lifetimeRows = useMemo<EnrichedTokenRow[]>(
+    () => enrichLifetimeRows(snapshot?.tokenTotals ?? [], pricingRates),
+    [enrichLifetimeRows, snapshot?.tokenTotals, pricingRates],
+  );
 
   // Windowed per-model rows aggregated from dailyHistory (for 7d / 30d).
   // Prices ALL retained models per day (up to 256/day) so window costs never drop models.
+  const [enrichWindowRows] = useState(() => createDerivedList(tokenRowKey, enrichRow));
   const windowRows = useMemo<EnrichedTokenRow[]>(() => {
     if (!isWindowRange) return [];
     const byKey = new Map<
@@ -777,10 +805,9 @@ export function TokensPage() {
       }
     }
 
-    const out: EnrichedTokenRow[] = [];
-    for (const [key, agg] of byKey.entries()) {
-      const lastMs = parseUtcDateKeyMs(agg.lastActiveDate);
-      const synthetic: TokenTotalRow = {
+    const windowTotals = Array.from(
+      byKey,
+      ([key, agg]): TokenRowInput => ({
         key,
         nodeId: '',
         nodeName: `${agg.activeDays}d`,
@@ -792,15 +819,13 @@ export function TokensPage() {
         outputTokens: agg.outputTokens,
         peakDecodeTps: 0,
         peakPrefillTps: 0,
-        lastUpdatedTs: Number.isFinite(lastMs) ? lastMs : nowMs,
-      };
-      const enriched = enrichRow(synthetic, pricingRates);
-      enriched.activeDays = agg.activeDays;
-      enriched.lastActiveDate = agg.lastActiveDate;
-      out.push(enriched);
-    }
-    return out;
-  }, [isWindowRange, chartBuckets, nowMs, pricingRates]);
+        lastUpdatedTs: parseUtcDateKeyMs(agg.lastActiveDate),
+        activeDays: agg.activeDays,
+        lastActiveDate: agg.lastActiveDate,
+      }),
+    );
+    return enrichWindowRows(windowTotals, pricingRates);
+  }, [isWindowRange, chartBuckets, enrichWindowRows, pricingRates]);
 
   // Exact daily overflow rollup across chartBuckets (models evicted beyond per-day retention cap)
   const windowOverflow = useMemo(() => {
@@ -1309,7 +1334,6 @@ export function TokensPage() {
 
   // Daily & Weekly Averages derived from firstRecordedAt + active range window
   const periodAverages = useMemo(() => {
-    const todayStartMs = parseUtcDateKeyMs(toUtcDateKey(nowMs));
     let earliestTs: number | null = null;
 
     const firstRecordedAt = snapshot?.tokenSummary?.firstRecordedAt;
@@ -1399,7 +1423,7 @@ export function TokensPage() {
       firstRecordedDate: earliestTs !== null ? toUtcDateKey(earliestTs) : null,
     };
   }, [
-    nowMs,
+    todayStartMs,
     snapshot?.tokenSummary?.firstRecordedAt,
     dailyHistory,
     lifetimeRows,
@@ -3561,163 +3585,15 @@ export function TokensPage() {
               </thead>
 
               <tbody className="mono-num divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                {filteredRows.map((row) => {
-                  const cacheColor =
-                    row.cacheHitPct === null
-                      ? 'var(--text-muted)'
-                      : row.cacheHitPct >= 50
-                        ? 'var(--status-success)'
-                        : row.cacheHitPct >= 15
-                          ? 'var(--status-info)'
-                          : 'var(--text-secondary)';
-                  return (
-                    <tr key={row.key} className="transition-colors hover:bg-[var(--bg-hover)]">
-                      <td
-                        className="py-2 pr-2 font-sans text-[11.5px] font-medium break-words"
-                        style={{ color: 'var(--text-primary)' }}
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{row.model}</span>
-                          {row.attribution && row.attribution !== 'per-model' && (
-                            <span
-                              className="mono-num rounded px-1 py-px text-[9px] font-medium"
-                              style={{
-                                backgroundColor: 'var(--status-warning-soft)',
-                                color: 'var(--status-warning)',
-                              }}
-                              title={
-                                row.attribution === 'unattributed'
-                                  ? 'Multi-model engine without per-model counters: usage recorded in an explicit unattributed bucket'
-                                  : 'Attributed from engine-wide counters'
-                              }
-                            >
-                              {row.attribution === 'unattributed' ? 'multi-model' : 'engine-wide'}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-1.5 py-2 font-sans">
-                        <EngineBadge backend={row.backend} compact />
-                      </td>
-                      <td className={`whitespace-nowrap px-1.5 py-2 ${isWindowRange ? 'text-right' : ''}`}>
-                        {isWindowRange ? (
-                          <span
-                            className="text-[11px]"
-                            style={{ color: 'var(--text-secondary)' }}
-                            title={`Active on ${row.activeDays ?? 1} UTC ${(row.activeDays ?? 1) === 1 ? 'day' : 'days'} in ${rangeLabel}`}
-                          >
-                            {row.activeDays ?? 1}d
-                          </span>
-                        ) : (
-                          <Link
-                            to={`/node/${encodeURIComponent(row.nodeId)}`}
-                            className="text-[11px] font-medium hover:underline"
-                            style={{ color: 'var(--accent)' }}
-                            title={row.nodeName}
-                          >
-                            {row.nodeName.replace(/\.local$/i, '')}
-                          </Link>
-                        )}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
-                        style={{ color: 'var(--text-secondary)' }}
-                        title={`${fmtNum(row.promptTokens)} total prompt (${fmtNum(row.uncachedPromptTokens)} uncached + ${fmtNum(row.cachedTokens)} cached)`}
-                      >
-                        {fmtCompactTokens(row.promptTokens)}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
-                        style={{ color: 'var(--status-success)' }}
-                        title={fmtExactTooltip('cached tokens', row.cachedTokens)}
-                      >
-                        {fmtCompactTokens(row.cachedTokens)}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-medium"
-                        style={{ color: cacheColor }}
-                        title={
-                          row.cacheHitPct !== null
-                            ? `${fmtNum(row.cachedTokens)} cached / ${fmtNum(row.effectivePromptDenom)} total prompt (${row.cacheHitPct.toFixed(2)}%)`
-                            : 'No prompt tokens recorded'
-                        }
-                      >
-                        {row.cacheHitPct !== null ? `${row.cacheHitPct.toFixed(1)}%` : DASH}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
-                        style={{ color: 'var(--accent)' }}
-                        title={fmtExactTooltip('output tokens', row.outputTokens)}
-                      >
-                        {fmtCompactTokens(row.outputTokens)}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
-                        style={{ color: 'var(--text-primary)' }}
-                        title={fmtExactTooltip('total tokens', row.totalTokens)}
-                      >
-                        {fmtCompactTokens(row.totalTokens)}
-                      </td>
-                      <td
-                        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
-                        style={{
-                          color:
-                            row.cost.totalCostUsd > 0
-                              ? 'var(--status-success)'
-                              : 'var(--text-muted)',
-                        }}
-                        title={fmtCostTooltip(row.cost)}
-                      >
-                        <span>
-                          {row.cost.profile.matchType === 'tier' && row.cost.totalCostUsd > 0
-                            ? `~${fmtUsd(row.cost.totalCostUsd)}`
-                            : fmtUsd(row.cost.totalCostUsd)}
-                        </span>
-                      </td>
-                      {!isWindowRange && (
-                        <>
-                          <td
-                            className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
-                            style={{ color: row.peakDecodeTps > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
-                            title={
-                              row.peakDecodeTps > 0
-                                ? `Peak decode: ${row.peakDecodeTps} tok/s`
-                                : undefined
-                            }
-                          >
-                            {row.peakDecodeTps > 0 ? `${fmtTps(row.peakDecodeTps)} t/s` : DASH}
-                          </td>
-                          <td
-                            className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
-                            style={{ color: row.peakPrefillTps > 0 ? 'var(--status-info)' : 'var(--text-muted)' }}
-                            title={
-                              row.peakPrefillTps > 0
-                                ? `Peak prefill: ${row.peakPrefillTps} tok/s`
-                                : undefined
-                            }
-                          >
-                            {row.peakPrefillTps > 0 ? `${fmtTps(row.peakPrefillTps)} t/s` : DASH}
-                          </td>
-                        </>
-                      )}
-                      <td
-                        className="whitespace-nowrap py-2 pl-1.5 text-right text-[10.5px]"
-                        style={{ color: 'var(--text-muted)' }}
-                        title={
-                          isWindowRange && row.lastActiveDate
-                            ? `Last active UTC day: ${row.lastActiveDate}`
-                            : row.lastUpdatedTs
-                              ? new Date(row.lastUpdatedTs).toLocaleString()
-                              : undefined
-                        }
-                      >
-                        {isWindowRange && row.lastActiveDate
-                          ? fmtShortUtcDate(row.lastActiveDate)
-                          : fmtRelativeTime(row.lastUpdatedTs)}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {filteredRows.map((row) => (
+                  <TokenTableRow
+                    key={row.key}
+                    row={row}
+                    isWindowRange={isWindowRange}
+                    rangeLabel={rangeLabel}
+                    lastSeen={fmtRelativeTime(row.lastUpdatedTs)}
+                  />
+                ))}
                 {includeOverflowInTable && (
                   <tr
                     className="transition-colors hover:bg-[var(--bg-hover)]"
@@ -4179,6 +4055,175 @@ export function TokensPage() {
   );
 }
 
+/** Memoized: `row` keeps its identity while unchanged, and `lastSeen` is passed in because it ages with the clock. */
+const TokenTableRow = React.memo(function TokenTableRow({
+  row,
+  isWindowRange,
+  rangeLabel,
+  lastSeen,
+}: {
+  row: EnrichedTokenRow;
+  isWindowRange: boolean;
+  rangeLabel: string;
+  lastSeen: string;
+}) {
+  const cacheColor =
+    row.cacheHitPct === null
+      ? 'var(--text-muted)'
+      : row.cacheHitPct >= 50
+        ? 'var(--status-success)'
+        : row.cacheHitPct >= 15
+          ? 'var(--status-info)'
+          : 'var(--text-secondary)';
+  return (
+    <tr className="transition-colors hover:bg-[var(--bg-hover)]">
+      <td
+        className="py-2 pr-2 font-sans text-[11.5px] font-medium break-words"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span>{row.model}</span>
+          {row.attribution && row.attribution !== 'per-model' && (
+            <span
+              className="mono-num rounded px-1 py-px text-[9px] font-medium"
+              style={{
+                backgroundColor: 'var(--status-warning-soft)',
+                color: 'var(--status-warning)',
+              }}
+              title={
+                row.attribution === 'unattributed'
+                  ? 'Multi-model engine without per-model counters: usage recorded in an explicit unattributed bucket'
+                  : 'Attributed from engine-wide counters'
+              }
+            >
+              {row.attribution === 'unattributed' ? 'multi-model' : 'engine-wide'}
+            </span>
+          )}
+        </div>
+      </td>
+      <td className="whitespace-nowrap px-1.5 py-2 font-sans">
+        <EngineBadge backend={row.backend} compact />
+      </td>
+      <td className={`whitespace-nowrap px-1.5 py-2 ${isWindowRange ? 'text-right' : ''}`}>
+        {isWindowRange ? (
+          <span
+            className="text-[11px]"
+            style={{ color: 'var(--text-secondary)' }}
+            title={`Active on ${row.activeDays ?? 1} UTC ${(row.activeDays ?? 1) === 1 ? 'day' : 'days'} in ${rangeLabel}`}
+          >
+            {row.activeDays ?? 1}d
+          </span>
+        ) : (
+          <Link
+            to={`/node/${encodeURIComponent(row.nodeId)}`}
+            className="text-[11px] font-medium hover:underline"
+            style={{ color: 'var(--accent)' }}
+            title={row.nodeName}
+          >
+            {row.nodeName.replace(/\.local$/i, '')}
+          </Link>
+        )}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
+        style={{ color: 'var(--text-secondary)' }}
+        title={`${fmtNum(row.promptTokens)} total prompt (${fmtNum(row.uncachedPromptTokens)} uncached + ${fmtNum(row.cachedTokens)} cached)`}
+      >
+        {fmtCompactTokens(row.promptTokens)}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
+        style={{ color: 'var(--status-success)' }}
+        title={fmtExactTooltip('cached tokens', row.cachedTokens)}
+      >
+        {fmtCompactTokens(row.cachedTokens)}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-medium"
+        style={{ color: cacheColor }}
+        title={
+          row.cacheHitPct !== null
+            ? `${fmtNum(row.cachedTokens)} cached / ${fmtNum(row.effectivePromptDenom)} total prompt (${row.cacheHitPct.toFixed(2)}%)`
+            : 'No prompt tokens recorded'
+        }
+      >
+        {row.cacheHitPct !== null ? `${row.cacheHitPct.toFixed(1)}%` : DASH}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
+        style={{ color: 'var(--accent)' }}
+        title={fmtExactTooltip('output tokens', row.outputTokens)}
+      >
+        {fmtCompactTokens(row.outputTokens)}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
+        style={{ color: 'var(--text-primary)' }}
+        title={fmtExactTooltip('total tokens', row.totalTokens)}
+      >
+        {fmtCompactTokens(row.totalTokens)}
+      </td>
+      <td
+        className="whitespace-nowrap px-1.5 py-2 text-right text-[11px] font-semibold"
+        style={{
+          color:
+            row.cost.totalCostUsd > 0
+              ? 'var(--status-success)'
+              : 'var(--text-muted)',
+        }}
+        title={fmtCostTooltip(row.cost)}
+      >
+        <span>
+          {row.cost.profile.matchType === 'tier' && row.cost.totalCostUsd > 0
+            ? `~${fmtUsd(row.cost.totalCostUsd)}`
+            : fmtUsd(row.cost.totalCostUsd)}
+        </span>
+      </td>
+      {!isWindowRange && (
+        <>
+          <td
+            className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
+            style={{ color: row.peakDecodeTps > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
+            title={
+              row.peakDecodeTps > 0
+                ? `Peak decode: ${row.peakDecodeTps} tok/s`
+                : undefined
+            }
+          >
+            {row.peakDecodeTps > 0 ? `${fmtTps(row.peakDecodeTps)} t/s` : DASH}
+          </td>
+          <td
+            className="whitespace-nowrap px-1.5 py-2 text-right text-[11px]"
+            style={{ color: row.peakPrefillTps > 0 ? 'var(--status-info)' : 'var(--text-muted)' }}
+            title={
+              row.peakPrefillTps > 0
+                ? `Peak prefill: ${row.peakPrefillTps} tok/s`
+                : undefined
+            }
+          >
+            {row.peakPrefillTps > 0 ? `${fmtTps(row.peakPrefillTps)} t/s` : DASH}
+          </td>
+        </>
+      )}
+      <td
+        className="whitespace-nowrap py-2 pl-1.5 text-right text-[10.5px]"
+        style={{ color: 'var(--text-muted)' }}
+        title={
+          isWindowRange && row.lastActiveDate
+            ? `Last active UTC day: ${row.lastActiveDate}`
+            : row.lastUpdatedTs
+              ? new Date(row.lastUpdatedTs).toLocaleString()
+              : undefined
+        }
+      >
+        {isWindowRange && row.lastActiveDate
+          ? fmtShortUtcDate(row.lastActiveDate)
+          : lastSeen}
+      </td>
+    </tr>
+  );
+});
+
 function TokenKpiCard({
   label,
   value,
@@ -4315,7 +4360,117 @@ function SortableTh({
   );
 }
 
-function DailyVolumeChart({
+function DayBar({
+  heightPct,
+  dimmed,
+  children,
+}: {
+  heightPct: number;
+  dimmed: boolean;
+  children: React.ReactNode;
+}) {
+  const isVisibleMove = useIsVisibleMove(heightPct);
+  return (
+    <div
+      className={`mx-auto flex w-full max-w-[36px] flex-col-reverse overflow-hidden rounded-t-[3px] duration-200 ${
+        isVisibleMove ? 'transition-[height,opacity]' : 'transition-opacity'
+      }`}
+      style={{ height: `${heightPct}%`, opacity: dimmed ? 0.55 : 1 }}
+    >
+      {children}
+    </div>
+  );
+}
+
+function dailyBucketKey(b: DailyTokenBucket): string {
+  return b.date;
+}
+
+function enrichDailyBucket(b: DailyTokenBucket, pricingRates?: PricingRateOverrides) {
+  const counts = normalizeConservedCounts(b);
+  const uncached = counts.uncachedPromptTokens;
+  const cached = counts.cachedTokens;
+  const output = counts.outputTokens;
+  const total = counts.totalTokens;
+  let costUsd =
+    total > 0 && Number.isFinite(b.estimatedCostUsd) && b.estimatedCostUsd > 0
+      ? b.estimatedCostUsd
+      : 0;
+  let savingsUsd =
+    total > 0 && Number.isFinite(b.cacheSavingsUsd) && b.cacheSavingsUsd > 0
+      ? b.cacheSavingsUsd
+      : 0;
+  const hasModels = total > 0 && Boolean(b.models && b.models.length > 0);
+  const hasOverflow =
+    total > 0 &&
+    Boolean(
+      b.overflow &&
+        (normalizeConservedCounts(b.overflow).totalTokens > 0 ||
+          (Number.isFinite(b.overflow.estimatedCostUsd) && b.overflow.estimatedCostUsd > 0)),
+    );
+  if (hasModels || hasOverflow) {
+    let liveCost = 0;
+    let liveSavings = 0;
+    for (const m of b.models ?? []) {
+      const mCounts = normalizeConservedCounts(m);
+      if (mCounts.totalTokens <= 0) continue;
+      const est = estimateTokenRowCost(
+        {
+          key: `chart::${b.date}::${m.backend ?? 'unknown'}::${m.model}`,
+          nodeId: '',
+          nodeName: '',
+          backend: m.backend ?? 'unknown',
+          model: m.model,
+          promptTokens: mCounts.promptTokens,
+          uncachedPromptTokens: mCounts.uncachedPromptTokens,
+          cachedTokens: mCounts.cachedTokens,
+          outputTokens: mCounts.outputTokens,
+          peakDecodeTps: 0,
+          peakPrefillTps: 0,
+          lastUpdatedTs: 0,
+        },
+        pricingRates,
+      );
+      liveCost += est.totalCostUsd;
+      liveSavings += est.cacheSavingsUsd;
+    }
+    if (b.overflow) {
+      if (Number.isFinite(b.overflow.estimatedCostUsd) && b.overflow.estimatedCostUsd > 0) {
+        liveCost += b.overflow.estimatedCostUsd;
+      }
+      if (Number.isFinite(b.overflow.cacheSavingsUsd) && b.overflow.cacheSavingsUsd > 0) {
+        liveSavings += b.overflow.cacheSavingsUsd;
+      }
+    }
+    costUsd = liveCost;
+    savingsUsd = liveSavings;
+  }
+  const peakDec = sanitizePeak(b.peakDecodeTps, MAX_PLAUSIBLE_DECODE_TPS);
+  const peakPre = sanitizePeak(b.peakPrefillTps, MAX_PLAUSIBLE_PREFILL_TPS);
+  const peakFleetDec = sanitizeFleetPeak(b.peakFleetDecodeTps, MAX_PLAUSIBLE_DECODE_TPS);
+  const peakFleetPre = sanitizeFleetPeak(b.peakFleetPrefillTps, MAX_PLAUSIBLE_PREFILL_TPS);
+  const displayDec =
+    peakFleetDec !== null
+      ? Math.max(peakFleetDec, peakDec ?? 0)
+      : peakDec;
+  return {
+    date: b.date,
+    shortDate: fmtShortUtcDate(b.date),
+    uncached,
+    cached,
+    output,
+    total,
+    costUsd,
+    savingsUsd,
+    peakDec,
+    peakPre,
+    peakFleetDec,
+    peakFleetPre,
+    displayDec,
+  };
+}
+
+const DailyVolumeChart = React.memo(function DailyVolumeChart({
   buckets,
   range,
   rangeLabel,
@@ -4332,92 +4487,10 @@ function DailyVolumeChart({
 }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
+  const [enrichDays] = useState(() => createDerivedList(dailyBucketKey, enrichDailyBucket));
   const enriched = useMemo(
-    () =>
-      buckets.map((b) => {
-        const counts = normalizeConservedCounts(b);
-        const uncached = counts.uncachedPromptTokens;
-        const cached = counts.cachedTokens;
-        const output = counts.outputTokens;
-        const total = counts.totalTokens;
-        let costUsd =
-          total > 0 && Number.isFinite(b.estimatedCostUsd) && b.estimatedCostUsd > 0
-            ? b.estimatedCostUsd
-            : 0;
-        let savingsUsd =
-          total > 0 && Number.isFinite(b.cacheSavingsUsd) && b.cacheSavingsUsd > 0
-            ? b.cacheSavingsUsd
-            : 0;
-        const hasModels = total > 0 && Boolean(b.models && b.models.length > 0);
-        const hasOverflow =
-          total > 0 &&
-          Boolean(
-            b.overflow &&
-              (normalizeConservedCounts(b.overflow).totalTokens > 0 ||
-                (Number.isFinite(b.overflow.estimatedCostUsd) && b.overflow.estimatedCostUsd > 0)),
-          );
-        if (hasModels || hasOverflow) {
-          let liveCost = 0;
-          let liveSavings = 0;
-          for (const m of b.models ?? []) {
-            const mCounts = normalizeConservedCounts(m);
-            if (mCounts.totalTokens <= 0) continue;
-            const est = estimateTokenRowCost(
-              {
-                key: `chart::${b.date}::${m.backend ?? 'unknown'}::${m.model}`,
-                nodeId: '',
-                nodeName: '',
-                backend: m.backend ?? 'unknown',
-                model: m.model,
-                promptTokens: mCounts.promptTokens,
-                uncachedPromptTokens: mCounts.uncachedPromptTokens,
-                cachedTokens: mCounts.cachedTokens,
-                outputTokens: mCounts.outputTokens,
-                peakDecodeTps: 0,
-                peakPrefillTps: 0,
-                lastUpdatedTs: 0,
-              },
-              pricingRates,
-            );
-            liveCost += est.totalCostUsd;
-            liveSavings += est.cacheSavingsUsd;
-          }
-          if (b.overflow) {
-            if (Number.isFinite(b.overflow.estimatedCostUsd) && b.overflow.estimatedCostUsd > 0) {
-              liveCost += b.overflow.estimatedCostUsd;
-            }
-            if (Number.isFinite(b.overflow.cacheSavingsUsd) && b.overflow.cacheSavingsUsd > 0) {
-              liveSavings += b.overflow.cacheSavingsUsd;
-            }
-          }
-          costUsd = liveCost;
-          savingsUsd = liveSavings;
-        }
-        const peakDec = sanitizePeak(b.peakDecodeTps, MAX_PLAUSIBLE_DECODE_TPS);
-        const peakPre = sanitizePeak(b.peakPrefillTps, MAX_PLAUSIBLE_PREFILL_TPS);
-        const peakFleetDec = sanitizeFleetPeak(b.peakFleetDecodeTps, MAX_PLAUSIBLE_DECODE_TPS);
-        const peakFleetPre = sanitizeFleetPeak(b.peakFleetPrefillTps, MAX_PLAUSIBLE_PREFILL_TPS);
-        const displayDec =
-          peakFleetDec !== null
-            ? Math.max(peakFleetDec, peakDec ?? 0)
-            : peakDec;
-        return {
-          date: b.date,
-          shortDate: fmtShortUtcDate(b.date),
-          uncached,
-          cached,
-          output,
-          total,
-          costUsd,
-          savingsUsd,
-          peakDec,
-          peakPre,
-          peakFleetDec,
-          peakFleetPre,
-          displayDec,
-        };
-      }),
-    [buckets, pricingRates],
+    () => enrichDays(buckets, pricingRates),
+    [enrichDays, buckets, pricingRates],
   );
 
   const maxDayTokens = useMemo(
@@ -4674,12 +4747,9 @@ function DailyVolumeChart({
 
                       {/* Stacked Bar Segments (bottom-to-top: Output -> Uncached -> Cached) */}
                       {totalHeightPct > 0 ? (
-                        <div
-                          className="mx-auto flex w-full max-w-[36px] flex-col-reverse overflow-hidden rounded-t-[3px] transition-[height,opacity] duration-200"
-                          style={{
-                            height: `${totalHeightPct}%`,
-                            opacity: hoveredIdx !== null && !isHovered ? 0.55 : 1,
-                          }}
+                        <DayBar
+                          heightPct={totalHeightPct}
+                          dimmed={hoveredIdx !== null && !isHovered}
                         >
                           {outPct > 0 && (
                             <div
@@ -4708,7 +4778,7 @@ function DailyVolumeChart({
                               }}
                             />
                           )}
-                        </div>
+                        </DayBar>
                       ) : (
                         <div
                           className="mx-auto h-[2px] w-full max-w-[36px] rounded-full opacity-35"
@@ -4736,4 +4806,4 @@ function DailyVolumeChart({
       )}
     </section>
   );
-}
+});
