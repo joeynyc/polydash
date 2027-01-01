@@ -33,27 +33,31 @@ async function serve(t: TestContext, handler: Handler): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
-/** Put a stub `ssh` on PATH; `batches()` and `gets()` count what it was asked to run. */
+/** Put a stub `ssh` on PATH that counts the batches and single GETs it runs. */
 function stubSsh(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-stub-'));
   const log = path.join(dir, 'log');
   const mode = path.join(dir, 'mode');
+  const argv = path.join(dir, 'argv');
+  const remotePath = path.join(dir, 'remote-path');
   fs.writeFileSync(log, '');
   fs.writeFileSync(
     path.join(dir, 'ssh'),
     `#!/bin/sh
+printf '%s\\n' "$*" >> '${argv}'
 for cmd; do :; done
+[ -f '${remotePath}' ] && PATH=$(/bin/cat '${remotePath}')
 case "$cmd" in
   *POLYDASH_HTTP_BATCH*)
     echo batch >> '${log}'
-    case "$(cat '${mode}' 2>/dev/null)" in
+    case "$(/bin/cat '${mode}' 2>/dev/null)" in
       fail) exit 1 ;;
-      cut) sh -c "$cmd" | head -c 400; exit 0 ;;
+      cut) /bin/sh -c "$cmd" | head -c 400; exit 0 ;;
       hang) echo $$ > '${dir}/pid'; exec sleep 30 ;;
     esac ;;
   *) echo get >> '${log}' ;;
 esac
-exec sh -c "$cmd"
+exec /bin/sh -c "$cmd"
 `,
     { mode: 0o755 },
   );
@@ -71,6 +75,19 @@ exec sh -c "$cmd"
         batches: lines.filter((l) => l === 'batch').length,
         gets: lines.filter((l) => l === 'get').length,
       };
+    },
+    argv: () => fs.readFileSync(argv, 'utf8').trim().split('\n'),
+    /** Limit the remote PATH to these tools (symlinks) and scripts. */
+    setRemoteTools(tools: string[], scripts: Record<string, string> = {}) {
+      const bin = fs.mkdtempSync(path.join(dir, 'bin-'));
+      for (const tool of tools) {
+        const real = ['/usr/bin', '/bin'].map((d) => path.join(d, tool)).find(fs.existsSync);
+        fs.symlinkSync(real!, path.join(bin, tool));
+      }
+      for (const [name, body] of Object.entries(scripts)) {
+        fs.writeFileSync(path.join(bin, name), body, { mode: 0o755 });
+      }
+      fs.writeFileSync(remotePath, bin);
     },
     setMode: (value: '' | 'fail' | 'cut' | 'hang') => fs.writeFileSync(mode, value),
     /** PID of the batch started in `hang` mode, once it runs. */
@@ -113,7 +130,7 @@ function makeCollector(
   t: TestContext,
   kind: 'dgx' | 'mac',
   engines: Engine[],
-  core: () => Promise<void> = async () => {},
+  { core = async () => {}, batching = true }: { core?: () => Promise<void>; batching?: boolean } = {},
 ) {
   const state = { engines, now: 1_750_000_000_000 };
   const exec = async (_s: string, _t: number, run: string): Promise<SshExecResult> => {
@@ -136,7 +153,12 @@ function makeCollector(
     platform: kind === 'dgx' ? 'dgx-spark' : 'apple-silicon',
     llmPorts: engines.map((e) => e.port),
   };
+  const previous = process.env.POLYDASH_SSH_BATCH;
+  if (batching) process.env.POLYDASH_SSH_BATCH = '1';
+  else delete process.env.POLYDASH_SSH_BATCH;
   const probe = new EngineProbe();
+  if (previous === undefined) delete process.env.POLYDASH_SSH_BATCH;
+  else process.env.POLYDASH_SSH_BATCH = previous;
   const collector =
     kind === 'dgx'
       ? new DgxCollector(config, probe, exec)
@@ -222,8 +244,9 @@ test('SSH batch returns the same responses as one SSH command per path, in every
     }
   });
   const clean = ['/ok', '/redirect', '/auth', '/large', '/bytes', '/spoof', '/empty', '/a?b=[1]&c=$HOME'];
-  const unclean = ['/hang', '/partial', '/reset', '/oversized', '/endless'];
-  const paths = [...clean, ...unclean, '/last'];
+  const failed = ['/hang', '/partial', '/reset'];
+  const tooLarge = ['/oversized', '/endless'];
+  const paths = [...clean, ...failed, ...tooLarge, '/last'];
 
   stubSsh(t);
   const single = await Promise.all(
@@ -231,37 +254,44 @@ test('SSH batch returns the same responses as one SSH command per path, in every
   );
   const batch = await sshHttpBatch(
     NODE,
-    paths.map((urlPath) => ({ port, urlPath, probeHost: '127.0.0.1' })),
+    paths.map((urlPath, lane) => ({ port, urlPath, probeHost: '127.0.0.1', lane })),
     1,
     new AbortController().signal,
   );
   assert.ok(single.every(Boolean));
   assert.deepEqual([...batch.slice(0, clean.length), batch.at(-1)], single);
-  assert.deepEqual(
-    batch.slice(clean.length, -1),
-    unclean.map(() => null),
-    'failed or oversized responses are left to the per-path fetch',
-  );
-  assert.equal(batch[1]?.status, 302, 'redirects are reported, not followed');
-  assert.equal(batch[5]?.body, spoof);
+  assert.deepEqual(batch.slice(clean.length, -1), [
+    ...failed.map(() => null),
+    ...tooLarge.map(() => 'unusable'),
+  ]);
+  assert.equal(single[1]?.status, 302, 'redirects are reported, not followed');
+  assert.equal(single[5]?.body, spoof);
 
   // Framing alone, with no server: the same script under each shell.
-  const commands = [spoof, 'é'.repeat(1000), ''].map(
-    (body) => `printf '%s\\n__POLYDASH_META__:200|text/plain' '${body}'`,
-  );
-  let output = '';
+  const say = (body: string) =>
+    `printf '%s\\n__POLYDASH_META__:200|text/plain' '${body}'`;
+  const script = buildHttpBatchScript([
+    { lane: 0, command: say(spoof) },
+    { lane: 1, command: say('é'.repeat(1000)) },
+    { lane: 0, command: say('') },
+    { lane: 0, command: 'false' },
+    { lane: 0, command: say('behind a failure') },
+  ]);
+  const ok = (body: string) => ({ status: 200, contentType: 'text/plain', body });
   for (const shell of ['/bin/sh', '/bin/bash', '/bin/dash', '/bin/zsh']) {
     if (!fs.existsSync(shell)) continue;
-    output = spawnSync(shell, ['-c', buildHttpBatchScript([...commands, 'false'])], {
-      encoding: 'latin1',
-    }).stdout;
-    const bodies = parseHttpBatch(`login banner 1 2\n${output}`, 4).map((r) => r?.body);
-    assert.deepEqual(bodies, [spoof, 'é'.repeat(1000), '', undefined], shell);
-  }
-  const full = parseHttpBatch(output, 4);
-  for (let cut = 0; cut < output.length; cut += 7) {
-    for (const [i, res] of parseHttpBatch(output.slice(0, cut), 4).entries()) {
-      assert.ok(res === null || res.body === full[i]?.body, `cut at ${cut}`);
+    const output = spawnSync(shell, ['-c', script], { encoding: 'latin1' }).stdout;
+    assert.deepEqual(
+      parseHttpBatch(`login banner 1 2\n${output}`, 5),
+      [ok(spoof), ok('é'.repeat(1000)), ok(''), null, 'skipped'],
+      shell,
+    );
+    for (let cut = 0; cut < output.length; cut += 7) {
+      assert.deepEqual(
+        parseHttpBatch(output.slice(0, cut), 5),
+        new Array(5).fill('unusable'),
+        `${shell} cut at ${cut}`,
+      );
     }
   }
   assert.equal(credentials, 0);
@@ -274,11 +304,11 @@ test('SSH batch refuses unsafe ports, paths and hosts instead of quoting them', 
   const results = await sshHttpBatch(
     NODE,
     [
-      { port, urlPath: `/a';touch${'\t'}${marker};'`, probeHost: '127.0.0.1' },
-      { port, urlPath: `/b';touch\${IFS}${marker};'`, probeHost: '127.0.0.1' },
-      { port: `${port};touch ${marker}` as unknown as number, urlPath: '/', probeHost: '127.0.0.1' },
-      { port, urlPath: '/', probeHost: `127.0.0.1;touch ${marker}` },
-      { port, urlPath: '/fine', probeHost: '127.0.0.1' },
+      { port, urlPath: `/a';touch${'\t'}${marker};'`, probeHost: '127.0.0.1', lane: 0 },
+      { port, urlPath: `/b';touch\${IFS}${marker};'`, probeHost: '127.0.0.1', lane: 1 },
+      { port: `${port};touch ${marker}` as unknown as number, urlPath: '/', probeHost: '127.0.0.1', lane: 2 },
+      { port, urlPath: '/', probeHost: `127.0.0.1;touch ${marker}`, lane: 3 },
+      { port, urlPath: '/fine', probeHost: '127.0.0.1', lane: 4 },
     ],
     1,
     new AbortController().signal,
@@ -286,11 +316,115 @@ test('SSH batch refuses unsafe ports, paths and hosts instead of quoting them', 
   assert.equal(results[0], null);
   assert.equal(results[2], null);
   assert.equal(results[3], null);
-  assert.equal(results[4]?.body, 'ok');
+  assert.deepEqual(results[4], { status: 200, contentType: '', body: 'ok' });
   assert.equal(fs.existsSync(marker), false);
 });
 
+/**
+ * Stands in for curl 7.29 (2013): accepts only options that release had, and
+ * only the two write-out variables it needs.
+ */
+const OLD_CURL = `#!/bin/sh
+args="$*"
+while [ "$1" != -- ]; do
+  case "$1" in
+    -sS | -g) shift ;;
+    --max-time) case "$2" in '' | *[!0-9]*) exit 2 ;; esac; shift 2 ;;
+    -w) [ "$2" = '\\n__POLYDASH_META__:%{http_code}|%{content_type}' ] || exit 2; fmt=$2; shift 2 ;;
+    *) exit 2 ;;
+  esac
+done
+[ $# = 2 ] || exit 2
+exec /usr/bin/curl -sS -g --max-time 2 -w "$fmt" -- "$2"
+`;
+
 for (const kind of ['dgx', 'mac'] as const) {
+  test(`${kind} collector sends exactly the per-path SSH commands when POLYDASH_SSH_BATCH is unset`, async (t) => {
+    const ssh = stubSsh(t);
+    const port = await serve(t, llamaHandler());
+    const c = makeCollector(t, kind, [{ port, process: 'llama-server', pid: 41 }], { batching: false });
+    t.mock.method(Date, 'now', () => c.state.now);
+    await c.poll(true);
+    await c.poll();
+    await c.poll();
+    assert.deepEqual(ssh.take(), { batches: 0, gets: 15 });
+    const expected = ['/health', '/v1/models', '/metrics', '/props', '/slots'].map(
+      (p) =>
+        '-o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 ' +
+        '-o ControlMaster=auto -o ControlPersist=60s -o ControlPath=<socket> -o LogLevel=ERROR ' +
+        `-- ops@192.0.2.11 curl -sS -g --max-time 2 -w '\\n__POLYDASH_META__:%{http_code}|%{content_type}' -- 'http://127.0.0.1:${port}${p}' 2>/dev/null`,
+    );
+    assert.deepEqual(
+      ssh.argv().map((a) => a.replace(/ControlPath=\S+/, 'ControlPath=<socket>')).sort(),
+      [...expected, ...expected, ...expected].sort(),
+    );
+  });
+
+  test(`${kind} collector keeps three requests per engine and adds no retry when a port hangs`, async (t) => {
+    const ssh = stubSsh(t);
+    let hung = false;
+    let open = 0;
+    let peak = 0;
+    const answer = llamaHandler();
+    const port = await serve(t, (req, res) => {
+      if (hung) return;
+      peak = Math.max(peak, ++open);
+      setTimeout(() => {
+        open -= 1;
+        answer(req, res);
+      }, 30);
+    });
+    const c = makeCollector(t, kind, [{ port, process: 'llama-server', pid: 41 }]);
+    t.mock.method(Date, 'now', () => c.state.now);
+    await c.poll(true);
+    peak = 0;
+    await c.poll();
+    assert.deepEqual(ssh.take(), { batches: 1, gets: 5 });
+    assert.equal(peak, 3);
+
+    // The batch's timeout is the answer. Only /slots, which a llama.cpp process
+    // gets as a second step anyway, is still asked for.
+    hung = true;
+    const snap = await c.poll();
+    assert.equal(snap.engines[0].httpReachable, false);
+    assert.deepEqual(ssh.take(), { batches: 1, gets: 1 });
+    assert.match(ssh.argv().at(-1)!, /\/slots'/);
+  });
+
+  test(`${kind} collector gives per-path results with an old curl, without head, and without curl`, async (t) => {
+    const ssh = stubSsh(t);
+    const port = await serve(t, llamaHandler());
+    const engines = [{ port, process: 'llama-server', pid: 41 }];
+    const on = makeCollector(t, kind, engines);
+    const off = makeCollector(t, kind, engines, { batching: false });
+    t.mock.method(Date, 'now', () => on.state.now);
+    const pollBoth = async (slow = false) => {
+      const a = await on.poll(slow);
+      const used = ssh.take();
+      const b = await off.poll(slow);
+      ssh.take();
+      assert.deepEqual(a.engines, b.engines);
+      return { used, engines: a.engines };
+    };
+    await pollBoth(true);
+
+    ssh.setRemoteTools(['sh', 'cat', 'head'], { curl: OLD_CURL });
+    const old = await pollBoth();
+    assert.deepEqual(old.used, { batches: 1, gets: 0 });
+    assert.equal(old.engines[0].status, 'online');
+
+    ssh.setRemoteTools(['sh', 'cat', 'head']);
+    const noCurl = await pollBoth();
+    assert.equal(noCurl.engines[0].httpReachable, false);
+
+    ssh.setRemoteTools(['sh', 'cat', 'curl']);
+    await pollBoth(); // verifies the engine again
+    const noHead = await pollBoth();
+    assert.deepEqual(noHead.used, { batches: 1, gets: 5 });
+    assert.equal(noHead.engines[0].status, 'online');
+    assert.deepEqual((await pollBoth()).used, { batches: 0, gets: 5 });
+  });
+
   test(`${kind} collector batches verified engines, then follows PID changes, removal and auth`, async (t) => {
     const ssh = stubSsh(t);
     let model = 'qwen';
@@ -388,7 +522,7 @@ for (const kind of ['dgx', 'mac'] as const) {
     const ssh = stubSsh(t);
     const port = await serve(t, llamaHandler());
     let core = async () => {};
-    const c = makeCollector(t, kind, [{ port, process: 'llama-server', pid: 41 }], () => core());
+    const c = makeCollector(t, kind, [{ port, process: 'llama-server', pid: 41 }], { core: () => core() });
     t.mock.method(Date, 'now', () => c.state.now);
 
     /** Start a poll whose core command waits for `release` and whose batch hangs. */

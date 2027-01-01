@@ -14,16 +14,11 @@ export interface SshExecResult {
 
 export type SshMuxChannel = "default" | "optional";
 
-interface OutputOptions {
-  /** Kill the process once stdout exceeds this many bytes (default 4 MiB). */
-  maxOutputBytes?: number;
-  /** `latin1` keeps one character per byte so callers can slice by byte length. */
-  encoding?: "utf8" | "latin1";
-}
-
-export interface SshExecOptions extends OutputOptions {
+export interface SshExecOptions {
   signal?: AbortSignal;
   channel?: SshMuxChannel;
+  /** `latin1` keeps one character per byte so callers can slice by byte length. */
+  encoding?: "utf8" | "latin1";
 }
 
 export interface LocalExecOptions {
@@ -418,7 +413,7 @@ function runProcessCancellable(
   timeoutMs: number,
   signal?: AbortSignal,
   useProcessGroup = false,
-  { maxOutputBytes = MAX_OUTPUT_BYTES, encoding = "utf8" }: OutputOptions = {},
+  encoding: "utf8" | "latin1" = "utf8",
 ): Promise<SpawnRunResult> {
   const start = Date.now();
 
@@ -524,7 +519,7 @@ function runProcessCancellable(
       }
       if (overflowed) {
         const err = new Error(
-          `${file} stdout exceeded ${maxOutputBytes} bytes`,
+          `${file} stdout exceeded ${MAX_OUTPUT_BYTES} bytes`,
         ) as ExecFileException & { timedOut?: boolean };
         err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         err.killed = true;
@@ -629,7 +624,7 @@ function runProcessCancellable(
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > maxOutputBytes) {
+      if (stdoutBytes > MAX_OUTPUT_BYTES) {
         overflowed = true;
         terminateChild();
         return;
@@ -681,7 +676,7 @@ function runProcessCancellable(
 
       if (overflowed) {
         const err = new Error(
-          `${file} stdout exceeded ${maxOutputBytes} bytes`,
+          `${file} stdout exceeded ${MAX_OUTPUT_BYTES} bytes`,
         ) as ExecFileException & { timedOut?: boolean };
         err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         err.killed = true;
@@ -977,7 +972,7 @@ function runSshOnce(
     timeoutMs,
     options?.signal,
     false,
-    options,
+    options?.encoding,
   );
 }
 
@@ -1395,90 +1390,112 @@ export interface SshHttpRequest {
   port: number;
   urlPath: string;
   probeHost: string;
+  /** Requests in one lane run one after another; lanes run in parallel. */
+  lane: number;
 }
 
+/**
+ * - `null`: the GET failed, exactly as `sshHttpGet` reports it
+ * - `"skipped"`: not tried, because an earlier GET in its lane failed
+ * - `"unusable"`: too large or cut off, so the answer is unknown
+ */
+export type SshBatchResult = HttpProbeResponse | null | "skipped" | "unusable";
+
 const BATCH_START = "===POLYDASH_HTTP_BATCH===\n";
+const BATCH_END = "===END===";
 /** Cap per response, trailer included; larger bodies need their own sshHttpGet. */
 const MAX_BATCH_RESPONSE_BYTES = 512 * 1024;
 const BATCH_FRAME_RE = /(\d{1,4}) (\d{1,7})\n/y;
-const CURL_EXIT_OK = "|0";
 
 /**
- * POSIX sh script running every curl command in parallel. Each response is held
- * in a shell variable, so a slow path never blocks another, and the nested
- * pipelines print the frames one after another without remote temp files.
- * Frames are `<index> <byte length>\n<bytes>`, so a body can hold anything,
- * including text that looks like a frame.
+ * POSIX sh script running each lane of curl commands in parallel. A lane stops
+ * at its first failure, so a hung port costs one curl timeout. Lanes buffer
+ * their output in a shell variable, so they never wait for each other, and the
+ * nested pipelines print them in turn without remote temp files. Frames are
+ * `<index> <byte length>\n<bytes>|<curl exit code>`, so a body can hold
+ * anything, including text that looks like a frame.
  */
-export function buildHttpBatchScript(commands: string[]): string {
+export function buildHttpBatchScript(
+  requests: Array<{ command: string; lane: number }>,
+): string {
+  const lanes = new Map<number, string[]>();
+  for (const [i, { command, lane }] of requests.entries()) {
+    const steps = lanes.get(lane) ?? [];
+    steps.push(`pd_get ${i} ${command}`);
+    lanes.set(lane, steps);
+  }
   let body = ":";
-  for (let i = commands.length - 1; i >= 0; i--) {
-    body = `{ ${commands[i]} </dev/null; printf '|%s' "$?"; } | pd ${i} | { ${body}; cat; }`;
+  for (const steps of lanes.values()) {
+    body = `{ o=; ${steps.join(" && ")}; printf %s "$o"; } | { ${body}; cat; }`;
   }
   return `LC_ALL=C; export LC_ALL
-pd() { b=$(head -c ${MAX_BATCH_RESPONSE_BYTES}); printf '%s %s\\n%s' "$1" "\${#b}" "$b"; }
+pd_get() {
+  i=$1; shift
+  b=$({ "$@" </dev/null; printf '|%s' "$?"; } | head -c ${MAX_BATCH_RESPONSE_BYTES})
+  o="$o$i \${#b}
+$b"
+  case $b in *'|0') ;; *) return 1 ;; esac
+}
 printf '${BATCH_START.trim()}\\n'
-${body}`;
+${body}
+printf '${BATCH_END}'`;
 }
 
-/**
- * Split latin1-decoded batch output into one entry per command. An entry stays
- * null unless its frame is whole, under the size cap, and its curl exited 0.
- */
-export function parseHttpBatch(
-  stdout: string,
-  count: number,
-): Array<HttpProbeResponse | null> {
-  const out = new Array<HttpProbeResponse | null>(count).fill(null);
+/** Split latin1-decoded batch output into one result per request. */
+export function parseHttpBatch(stdout: string, count: number): SshBatchResult[] {
+  const out = new Array<SshBatchResult>(count).fill("skipped");
   const start = stdout.indexOf(BATCH_START);
-  if (start === -1) return out;
   let pos = start + BATCH_START.length;
-  for (;;) {
+  while (start !== -1) {
     BATCH_FRAME_RE.lastIndex = pos;
     const frame = BATCH_FRAME_RE.exec(stdout);
-    if (!frame) return out;
-    const index = Number(frame[1]);
+    if (!frame) break;
     const from = BATCH_FRAME_RE.lastIndex;
     pos = from + Number(frame[2]);
-    if (pos > stdout.length) return out;
-    if (index >= count || pos - from >= MAX_BATCH_RESPONSE_BYTES) continue;
-    const text = Buffer.from(stdout.slice(from, pos), "latin1").toString("utf8");
-    if (text.endsWith(CURL_EXIT_OK)) {
-      out[index] = parseCurlOutput(text.slice(0, -CURL_EXIT_OK.length));
-    }
+    const bytes = stdout.slice(from, pos);
+    const exit = /\|(\d{1,3})$/.exec(bytes);
+    out[Number(frame[1])] =
+      !exit || bytes.length >= MAX_BATCH_RESPONSE_BYTES
+        ? "unusable"
+        : exit[1] !== "0"
+          ? null
+          : parseCurlOutput(
+              Buffer.from(bytes.slice(0, exit.index), "latin1").toString("utf8"),
+            );
   }
+  // Frames must run up to the end marker, or part of the output is missing.
+  if (start === -1 || stdout.slice(pos).trim() !== BATCH_END) {
+    return out.fill("unusable");
+  }
+  return out;
 }
 
-/**
- * Run several remote GETs in one SSH command. Entries match `requests` by index;
- * null means "not fetched cleanly" and the caller should use sshHttpGet instead.
- */
+/** Run several remote GETs in one SSH command. Results match `requests` by index. */
 export async function sshHttpBatch(
   node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
   requests: SshHttpRequest[],
   timeoutSec: number,
   signal: AbortSignal,
-): Promise<Array<HttpProbeResponse | null>> {
+): Promise<SshBatchResult[]> {
   const clampedTimeoutSec = clampCurlTimeoutSec(timeoutSec);
-  const commands = requests.map(
-    (r) =>
-      buildCurlCommand(r.port, r.urlPath, clampedTimeoutSec, r.probeHost) ??
-      "false",
+  const script = buildHttpBatchScript(
+    requests.map((r) => ({
+      lane: r.lane,
+      command:
+        buildCurlCommand(r.port, r.urlPath, clampedTimeoutSec, r.probeHost) ??
+        "false",
+    })),
   );
   try {
     const { stdout } = await sshExec(
       node,
-      `sh -c ${shellSingleQuote(buildHttpBatchScript(commands))}`,
+      `sh -c ${shellSingleQuote(script)}`,
       (clampedTimeoutSec + 2) * 1000,
-      {
-        signal,
-        encoding: "latin1",
-        maxOutputBytes: (requests.length + 1) * MAX_BATCH_RESPONSE_BYTES,
-      },
+      { signal, encoding: "latin1" },
     );
     return parseHttpBatch(stdout, requests.length);
   } catch {
-    return requests.map(() => null);
+    return requests.map(() => "unusable");
   }
 }
 
