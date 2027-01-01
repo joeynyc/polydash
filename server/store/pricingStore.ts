@@ -165,6 +165,13 @@ async function readResponseTextWithCap(
   return text;
 }
 
+interface PricingCapture {
+  catalog: Record<string, OpenRouterRateEntry>;
+  source: LivePricingSource;
+  fetchedAt: number | null;
+  lastError: string | null;
+}
+
 export class PricingStore {
   private readonly filePath: string;
   private readonly enabled: boolean;
@@ -218,6 +225,16 @@ export class PricingStore {
     return this.catalog;
   }
 
+  /** Point-in-time catalog and sync status (a refresh replaces the catalog, never mutates it). */
+  capture(): PricingCapture {
+    return {
+      catalog: this.catalog,
+      source: this.source,
+      fetchedAt: this.fetchedAt,
+      lastError: this.lastError,
+    };
+  }
+
   /**
    * Build the compact `LivePricingState` for WebSocket snapshots and `/api/pricing`.
    * Emits ONLY curated `MODEL_PRICING_PROFILES` + `FRONTIER_BENCHMARKS` reference models
@@ -225,11 +242,12 @@ export class PricingStore {
    */
   getClientPricingState(
     activeModelNames: readonly string[] = [],
+    { catalog, source, fetchedAt, lastError } = this.capture(),
   ): LivePricingState {
     const projected: Record<string, OpenRouterRateEntry> = {};
 
     for (const refKey of CURATED_REFERENCE_KEYS) {
-      const hit = this.catalog[refKey];
+      const hit = catalog[refKey];
       if (hit) {
         projected[refKey] = { ...hit };
       }
@@ -241,20 +259,20 @@ export class PricingStore {
       if (!key || Object.prototype.hasOwnProperty.call(projected, key)) {
         continue;
       }
-      const hit = this.catalog[key];
+      const hit = catalog[key];
       if (hit) {
         projected[key] = { ...hit };
       }
     }
 
-    const catalogCount = Object.keys(this.catalog).length;
+    const catalogCount = Object.keys(catalog).length;
     return {
-      source: this.source,
-      fetchedAt: this.fetchedAt,
+      source,
+      fetchedAt,
       syncEnabled: this.enabled,
       modelCount:
-        this.source === "builtin-snapshot" ? BUILTIN_MODEL_COUNT : catalogCount,
-      lastError: this.lastError,
+        source === "builtin-snapshot" ? BUILTIN_MODEL_COUNT : catalogCount,
+      lastError,
       rates: projected,
     };
   }

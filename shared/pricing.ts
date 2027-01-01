@@ -729,6 +729,30 @@ export function parseOpenRouterModelsPayload(
   return out;
 }
 
+/**
+ * First valid entry per lowercased key, built once per catalog object.
+ * Catalogs are replaced wholesale on every refresh and never mutated in place.
+ */
+const rateIndexByCatalog = new WeakMap<
+  PricingRateOverrides,
+  Map<string, OpenRouterRateEntry>
+>();
+
+function getRateIndex(
+  overrides: PricingRateOverrides,
+): Map<string, OpenRouterRateEntry> {
+  let index = rateIndexByCatalog.get(overrides);
+  if (!index) {
+    index = new Map();
+    for (const [k, v] of Object.entries(overrides)) {
+      const lower = k.toLowerCase();
+      if (!index.has(lower) && isValidRateEntry(v)) index.set(lower, v);
+    }
+    rateIndexByCatalog.set(overrides, index);
+  }
+  return index;
+}
+
 function lookupRateOverride(
   overrides: PricingRateOverrides | null | undefined,
   key: string | null | undefined,
@@ -745,12 +769,7 @@ function lookupRateOverride(
     const low = overrides[lower];
     return isValidRateEntry(low) ? low : null;
   }
-  for (const [k, v] of Object.entries(overrides)) {
-    if (k.toLowerCase() === lower && isValidRateEntry(v)) {
-      return v;
-    }
-  }
-  return null;
+  return getRateIndex(overrides).get(lower) ?? null;
 }
 
 function applyRateOverrideToProfile(
@@ -875,7 +894,34 @@ function extractParamBillions(model: string): number | null {
   return largest;
 }
 
+const MAX_MATCHED_PROFILES_PER_CATALOG = 2048;
+const NO_OVERRIDES: PricingRateOverrides = {};
+const matchedProfilesByCatalog = new WeakMap<
+  PricingRateOverrides,
+  Map<string, ModelPricingProfile>
+>();
+
+/** Matching is pure in `(model, catalog)`, so results are remembered per catalog object. */
 export function matchModelPricingProfile(
+  model: string,
+  overrides?: PricingRateOverrides | null,
+): ModelPricingProfile {
+  const catalog = overrides ?? NO_OVERRIDES;
+  let matched = matchedProfilesByCatalog.get(catalog);
+  if (!matched) {
+    matched = new Map();
+    matchedProfilesByCatalog.set(catalog, matched);
+  }
+  let profile = matched.get(model);
+  if (!profile) {
+    profile = resolveModelPricingProfile(model, overrides);
+    if (matched.size >= MAX_MATCHED_PROFILES_PER_CATALOG) matched.clear();
+    matched.set(model, profile);
+  }
+  return profile;
+}
+
+function resolveModelPricingProfile(
   model: string,
   overrides?: PricingRateOverrides | null,
 ): ModelPricingProfile {
