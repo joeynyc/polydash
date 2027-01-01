@@ -14,7 +14,7 @@ The repository **[AGENTS.md](./AGENTS.md)** walks through discovering SSH/Tailsc
 
 ## Screenshots
 
-*All screenshots below are rendered from the built-in synthetic demo fleet (`POLYDASH_DEMO=1 npm start`) using RFC 5737 documentation addresses (`192.0.2.x`).*
+*All screenshots below are rendered from the built-in synthetic demo fleet (`POLYDASH_DEMO=1 npm start`) using synthetic documentation and example addresses.*
 
 ### Cluster Overview — Heterogeneous Fleet & 7-Tile KPI Strip
 ![Cluster Overview](docs/screenshots/overview.png)
@@ -22,7 +22,23 @@ The repository **[AGENTS.md](./AGENTS.md)** walks through discovering SSH/Tailsc
 
 ### Tokens Tracked & Hosted API Cost Comparison
 ![Tokens Tracked and Hosted API Cost Comparison](docs/screenshots/tokens.png)
-*Cumulative token accounting with canonical uncached/cached/output splits, matched open-weight serverless API value, prefix/KV cache savings, frontier hosted API equivalents (**GPT-6.3 Astra**, **Gemini 4 Neon**, **Claude Opus 5.6**), local electricity estimate, versioned pricing rate card with sources, and click-to-filter **Top Models by Cost**, **Top Models by Volume**, and **By Node & By Engine** breakdowns.*
+*Cumulative token accounting with canonical uncached/cached/output splits, matched open-weight serverless API value, prefix/KV cache savings, frontier hosted API equivalents (**GPT-6.3 Astra**, **Gemini 4 Neon**, **Claude Opus 5.6**), projected local electricity with live power coverage pill (`Mixed · 6/6 fresh nodes (4 wall, 2 sensor)`), versioned pricing rate card with sources, and click-to-filter **Top Models by Cost**, **Top Models by Volume**, and **By Node & By Engine** breakdowns.*
+
+### Power & Efficiency — Wall Meters & Learned Calibration
+![Power and Efficiency](docs/screenshots/efficiency.png)
+*Real-time fleet efficiency (`tok/s/W`, `J/tok`, `$/1M`), live efficiency vs. fleet power chart, local electricity vs. hosted API comparison, efficiency leaderboard across Wall AC meter groups (`TP=4`) and System DC nodes, and external smart-plug wall telemetry (`Meross LAN` Wall AC vs. on-board sensors, PSU/system overhead, and `Backup model ready` learned calibration).*
+
+### Persisted UTC Energy History
+![Persisted UTC Energy History](docs/screenshots/energy.png)
+*Bounded UTC energy accounting showing measured kWh and computational electricity estimates (Flat What-If or dated tariff schedules), coincident peak power and coverage quality, daily energy stacked by measurement source (wall counter, integrated wall, unmetered component sensors), cumulative cost curve, UTC hourly energy heatmap (distinguishing measured hours, unobserved gaps, and future hours), and power vs. TP-deduped output token alignment.*
+
+### Passive Inference Performance Comparisons
+![Passive Inference Performance Comparisons](docs/screenshots/compare.png)
+*Read-only observational cohorts grouped by model, quantization, engine version, hardware, TP layout, cache state, context, and concurrency — separating aggregate, direct 1-req, and estimated per-req throughput, non-averaged reported-window TTFT summaries, unblended Wall AC vs. Component Sensor aligned `Wh/1M` efficiency, A/B diff selection, and CSV/JSON exports.*
+
+### Cluster Missions & Badges
+![Cluster Missions and Badges](docs/screenshots/missions.png)
+*80 passive cluster milestones across 8 categories (`Fleet`, `Tokens`, `Output`, `Hosted Equiv.`, `Energy`, `Speed`, `Caching`, `Craft`), XP rank progression (`12,075` total XP), "Up Next" closest milestones, retroactive history badges, tier and state filters, and collectible SVG medallions.*
 
 ### NVIDIA DGX Spark Node Detail (`GB10` + `DS41-Fast` TP=4)
 ![NVIDIA DGX Spark Node Detail](docs/screenshots/node-dgx.png)

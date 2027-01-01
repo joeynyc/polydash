@@ -34,6 +34,7 @@ import {
   ENERGY_MS_PER_DAY,
   ENERGY_MS_PER_HOUR,
   ENERGY_WATT_MS_PER_KWH,
+  mergeTimeIntervals,
   parseUtcDateStartMs,
   toUtcDateKey,
 } from "../shared/energyAccounting.ts";
@@ -1725,6 +1726,7 @@ export class DemoClusterManager {
       key: string,
       date: string,
       hour: number | undefined,
+      bucketStartMs: number,
       elapsedMs: number,
       dayIdx: number,
       hourOfDay: number,
@@ -1858,6 +1860,19 @@ export class DemoClusterManager {
       const coincidentNvidia = round1(dgxWallW * 1.1);
       const coincidentApple = round1((studioW + miniW) * 1.1);
 
+      const coveredSpansByVendor =
+        coveredMs > 0
+          ? {
+              all: [{ startMs: bucketStartMs, endMs: bucketStartMs + coveredMs }],
+              nvidia: [
+                { startMs: bucketStartMs, endMs: bucketStartMs + coveredMs },
+              ],
+              apple: [
+                { startMs: bucketStartMs, endMs: bucketStartMs + coveredMs },
+              ],
+            }
+          : {};
+
       return {
         key,
         date,
@@ -1872,6 +1887,7 @@ export class DemoClusterManager {
           nvidia: 4,
           apple: 2,
         },
+        coveredSpansByVendor,
         meters: {
           "dgx-cluster-plug": {
             id: "dgx-cluster-plug",
@@ -1906,10 +1922,28 @@ export class DemoClusterManager {
           date: dayKey,
           coincidentPeakByVendor: {},
           expectedNodesByVendor: { all: 6, nvidia: 4, apple: 2 },
+          coveredSpansByVendor: {},
           meters: {},
           nodes: {},
         };
         dailyMap.set(dayKey, daily);
+      }
+      if (hourBucket.coveredSpansByVendor) {
+        if (!daily.coveredSpansByVendor) {
+          daily.coveredSpansByVendor = {};
+        }
+        for (const [vk, spans] of Object.entries(
+          hourBucket.coveredSpansByVendor,
+        )) {
+          if (!spans || spans.length === 0) continue;
+          const k = vk as keyof NonNullable<
+            StoredEnergyBucket["coveredSpansByVendor"]
+          >;
+          daily.coveredSpansByVendor[k] = mergeTimeIntervals([
+            ...(daily.coveredSpansByVendor[k] ?? []),
+            ...spans,
+          ]);
+        }
       }
       for (const [vk, pv] of Object.entries(hourBucket.coincidentPeakByVendor)) {
         const k = vk as keyof StoredEnergyBucket["coincidentPeakByVendor"];
@@ -1989,6 +2023,7 @@ export class DemoClusterManager {
         dayKey,
         dayKey,
         undefined,
+        dayStart,
         ENERGY_MS_PER_DAY,
         29 - i,
         12,
@@ -2015,6 +2050,7 @@ export class DemoClusterManager {
         hourKey,
         dateKey,
         hour,
+        hStart,
         elapsed,
         Math.floor(h / 24) + 22,
         hour,
