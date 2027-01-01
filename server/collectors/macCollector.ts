@@ -1385,6 +1385,7 @@ export class MacCollector implements NodeCollector {
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
+  private sshBatchAbort: AbortController | null = null;
 
   constructor(
     config: NodeConfig,
@@ -1409,6 +1410,10 @@ export class MacCollector implements NodeCollector {
     if (this.coreAbort) {
       this.coreAbort.abort();
       this.coreAbort = null;
+    }
+    if (this.sshBatchAbort) {
+      this.sshBatchAbort.abort();
+      this.sshBatchAbort = null;
     }
     if (this.mactopAbort) {
       this.mactopAbort.abort();
@@ -1662,8 +1667,15 @@ export class MacCollector implements NodeCollector {
 
     const coreCtrl = new AbortController();
     this.coreAbort = coreCtrl;
+    const batchCtrl = new AbortController();
+    this.sshBatchAbort = batchCtrl;
 
     try {
+      const sshBatch = this.engineProbe.startSshBatch(
+        cfg,
+        this.lastSnapshot.listeningPorts,
+        batchCtrl.signal,
+      );
       const coreRes = await this.execScript(
         cfg,
         FAST_CORE_SCRIPT,
@@ -1915,6 +1927,7 @@ export class MacCollector implements NodeCollector {
           listeningPorts,
           this.slowCache.rawContainers,
           reachableHost,
+          sshBatch,
         );
       } catch {
         // Optional engine discovery error must not fail core Mac telemetry
@@ -2040,6 +2053,12 @@ export class MacCollector implements NodeCollector {
         })),
       };
       return this.lastSnapshot;
+    } finally {
+      // Stop a batch that outlived its poll (failed core, superseded config)
+      batchCtrl.abort();
+      if (this.sshBatchAbort === batchCtrl) {
+        this.sshBatchAbort = null;
+      }
     }
   }
 

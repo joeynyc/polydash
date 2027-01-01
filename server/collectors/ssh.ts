@@ -14,7 +14,14 @@ export interface SshExecResult {
 
 export type SshMuxChannel = "default" | "optional";
 
-export interface SshExecOptions {
+interface OutputOptions {
+  /** Kill the process once stdout exceeds this many bytes (default 4 MiB). */
+  maxOutputBytes?: number;
+  /** `latin1` keeps one character per byte so callers can slice by byte length. */
+  encoding?: "utf8" | "latin1";
+}
+
+export interface SshExecOptions extends OutputOptions {
   signal?: AbortSignal;
   channel?: SshMuxChannel;
 }
@@ -411,6 +418,7 @@ function runProcessCancellable(
   timeoutMs: number,
   signal?: AbortSignal,
   useProcessGroup = false,
+  { maxOutputBytes = MAX_OUTPUT_BYTES, encoding = "utf8" }: OutputOptions = {},
 ): Promise<SpawnRunResult> {
   const start = Date.now();
 
@@ -516,7 +524,7 @@ function runProcessCancellable(
       }
       if (overflowed) {
         const err = new Error(
-          `${file} stdout exceeded ${MAX_OUTPUT_BYTES} bytes`,
+          `${file} stdout exceeded ${maxOutputBytes} bytes`,
         ) as ExecFileException & { timedOut?: boolean };
         err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         err.killed = true;
@@ -621,7 +629,7 @@ function runProcessCancellable(
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_OUTPUT_BYTES) {
+      if (stdoutBytes > maxOutputBytes) {
         overflowed = true;
         terminateChild();
         return;
@@ -653,7 +661,7 @@ function runProcessCancellable(
 
     child.on("close", (code, exitSignal) => {
       const durationMs = Date.now() - start;
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stdout = Buffer.concat(stdoutChunks).toString(encoding);
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
 
       if (aborted) {
@@ -673,7 +681,7 @@ function runProcessCancellable(
 
       if (overflowed) {
         const err = new Error(
-          `${file} stdout exceeded ${MAX_OUTPUT_BYTES} bytes`,
+          `${file} stdout exceeded ${maxOutputBytes} bytes`,
         ) as ExecFileException & { timedOut?: boolean };
         err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
         err.killed = true;
@@ -931,7 +939,7 @@ function runSshOnce(
   controlPath: string,
   command: string,
   timeoutMs: number,
-  signal?: AbortSignal,
+  options?: SshExecOptions,
 ): Promise<SpawnRunResult> {
   const connectTimeoutSec = Math.max(
     1,
@@ -963,7 +971,14 @@ function runSshOnce(
   // Always separate SSH options from destination and remote command
   args.push("--", target, command);
 
-  return runProcessCancellable("ssh", args, timeoutMs, signal);
+  return runProcessCancellable(
+    "ssh",
+    args,
+    timeoutMs,
+    options?.signal,
+    false,
+    options,
+  );
 }
 
 /**
@@ -1027,7 +1042,7 @@ export async function sshExec(
     controlPath,
     command,
     rem1,
-    signal,
+    options,
   );
   if (attempt1.ok) {
     return attempt1.result;
@@ -1093,7 +1108,7 @@ export async function sshExec(
       controlPath,
       command,
       rem2,
-      signal,
+      options,
     );
     if (attempt2.ok) {
       return attempt2.result;
@@ -1287,17 +1302,15 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * Fallback HTTP GET executed on the remote host via curl over the multiplexed SSH socket.
- * Used when a service binds only loopback (127.0.0.1 / ::1) or direct HTTP fails.
- */
-export async function sshHttpGet(
-  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+const CURL_META_MARKER = "\n__POLYDASH_META__:";
+
+/** Build the remote curl command for one GET, or null when any input is unsafe. */
+function buildCurlCommand(
   port: number,
   urlPath: string,
-  timeoutSec = 2,
-  options?: SshExecOptions & { probeHost?: string | null },
-): Promise<HttpProbeResponse | null> {
+  clampedTimeoutSec: number,
+  probeHost?: string | null,
+): string | null {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
@@ -1309,23 +1322,62 @@ export async function sshHttpGet(
   }
 
   let formattedProbeHost = "127.0.0.1";
-  if (options?.probeHost) {
+  if (probeHost) {
     try {
-      formattedProbeHost = formatHostForUrl(options.probeHost);
+      formattedProbeHost = formatHostForUrl(probeHost);
     } catch {
       return null;
     }
   }
 
   const safePath = urlPath.startsWith("/") ? urlPath : `/${urlPath}`;
-  const clampedTimeoutSec = Math.max(
-    1,
-    Math.min(30, Number.isFinite(timeoutSec) ? Math.ceil(timeoutSec) : 2),
-  );
   const url = `http://${formattedProbeHost}:${port}${safePath}`;
   // Output status + content-type header marker followed by body, separating args from URL via `--`
   // Use `-g` (--globoff) so bracketed IPv6 URLs like `http://[::1]:port/...` are never globbed.
-  const cmd = `curl -sS -g --max-time ${clampedTimeoutSec} -w '\\n__POLYDASH_META__:%{http_code}|%{content_type}' -- ${shellSingleQuote(url)} 2>/dev/null`;
+  return `curl -sS -g --max-time ${clampedTimeoutSec} -w '\\n__POLYDASH_META__:%{http_code}|%{content_type}' -- ${shellSingleQuote(url)} 2>/dev/null`;
+}
+
+function parseCurlOutput(stdout: string): HttpProbeResponse | null {
+  const idx = stdout.lastIndexOf(CURL_META_MARKER);
+  if (idx === -1) return null;
+  const body = stdout.slice(0, idx);
+  const meta = stdout.slice(idx + CURL_META_MARKER.length).trim();
+  const [statusStr, contentType = ""] = meta.split("|");
+  const status = Number(statusStr);
+  if (!Number.isFinite(status) || status === 0) return null;
+  return {
+    status,
+    contentType: contentType.toLowerCase(),
+    body,
+  };
+}
+
+function clampCurlTimeoutSec(timeoutSec: number): number {
+  return Math.max(
+    1,
+    Math.min(30, Number.isFinite(timeoutSec) ? Math.ceil(timeoutSec) : 2),
+  );
+}
+
+/**
+ * Fallback HTTP GET executed on the remote host via curl over the multiplexed SSH socket.
+ * Used when a service binds only loopback (127.0.0.1 / ::1) or direct HTTP fails.
+ */
+export async function sshHttpGet(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  port: number,
+  urlPath: string,
+  timeoutSec = 2,
+  options?: SshExecOptions & { probeHost?: string | null },
+): Promise<HttpProbeResponse | null> {
+  const clampedTimeoutSec = clampCurlTimeoutSec(timeoutSec);
+  const cmd = buildCurlCommand(
+    port,
+    urlPath,
+    clampedTimeoutSec,
+    options?.probeHost,
+  );
+  if (cmd === null) return null;
   try {
     const { stdout } = await sshExec(
       node,
@@ -1333,21 +1385,100 @@ export async function sshHttpGet(
       (clampedTimeoutSec + 2) * 1000,
       options,
     );
-    const marker = "\n__POLYDASH_META__:";
-    const idx = stdout.lastIndexOf(marker);
-    if (idx === -1) return null;
-    const body = stdout.slice(0, idx);
-    const meta = stdout.slice(idx + marker.length).trim();
-    const [statusStr, contentType = ""] = meta.split("|");
-    const status = Number(statusStr);
-    if (!Number.isFinite(status) || status === 0) return null;
-    return {
-      status,
-      contentType: contentType.toLowerCase(),
-      body,
-    };
+    return parseCurlOutput(stdout);
   } catch {
     return null;
+  }
+}
+
+export interface SshHttpRequest {
+  port: number;
+  urlPath: string;
+  probeHost: string;
+}
+
+const BATCH_START = "===POLYDASH_HTTP_BATCH===\n";
+/** Cap per response, trailer included; larger bodies need their own sshHttpGet. */
+const MAX_BATCH_RESPONSE_BYTES = 512 * 1024;
+const BATCH_FRAME_RE = /(\d{1,4}) (\d{1,7})\n/y;
+const CURL_EXIT_OK = "|0";
+
+/**
+ * POSIX sh script running every curl command in parallel. Each response is held
+ * in a shell variable, so a slow path never blocks another, and the nested
+ * pipelines print the frames one after another without remote temp files.
+ * Frames are `<index> <byte length>\n<bytes>`, so a body can hold anything,
+ * including text that looks like a frame.
+ */
+export function buildHttpBatchScript(commands: string[]): string {
+  let body = ":";
+  for (let i = commands.length - 1; i >= 0; i--) {
+    body = `{ ${commands[i]} </dev/null; printf '|%s' "$?"; } | pd ${i} | { ${body}; cat; }`;
+  }
+  return `LC_ALL=C; export LC_ALL
+pd() { b=$(head -c ${MAX_BATCH_RESPONSE_BYTES}); printf '%s %s\\n%s' "$1" "\${#b}" "$b"; }
+printf '${BATCH_START.trim()}\\n'
+${body}`;
+}
+
+/**
+ * Split latin1-decoded batch output into one entry per command. An entry stays
+ * null unless its frame is whole, under the size cap, and its curl exited 0.
+ */
+export function parseHttpBatch(
+  stdout: string,
+  count: number,
+): Array<HttpProbeResponse | null> {
+  const out = new Array<HttpProbeResponse | null>(count).fill(null);
+  const start = stdout.indexOf(BATCH_START);
+  if (start === -1) return out;
+  let pos = start + BATCH_START.length;
+  for (;;) {
+    BATCH_FRAME_RE.lastIndex = pos;
+    const frame = BATCH_FRAME_RE.exec(stdout);
+    if (!frame) return out;
+    const index = Number(frame[1]);
+    const from = BATCH_FRAME_RE.lastIndex;
+    pos = from + Number(frame[2]);
+    if (pos > stdout.length) return out;
+    if (index >= count || pos - from >= MAX_BATCH_RESPONSE_BYTES) continue;
+    const text = Buffer.from(stdout.slice(from, pos), "latin1").toString("utf8");
+    if (text.endsWith(CURL_EXIT_OK)) {
+      out[index] = parseCurlOutput(text.slice(0, -CURL_EXIT_OK.length));
+    }
+  }
+}
+
+/**
+ * Run several remote GETs in one SSH command. Entries match `requests` by index;
+ * null means "not fetched cleanly" and the caller should use sshHttpGet instead.
+ */
+export async function sshHttpBatch(
+  node: Pick<NodeConfig, "host" | "sshUser" | "sshPort">,
+  requests: SshHttpRequest[],
+  timeoutSec: number,
+  signal: AbortSignal,
+): Promise<Array<HttpProbeResponse | null>> {
+  const clampedTimeoutSec = clampCurlTimeoutSec(timeoutSec);
+  const commands = requests.map(
+    (r) =>
+      buildCurlCommand(r.port, r.urlPath, clampedTimeoutSec, r.probeHost) ??
+      "false",
+  );
+  try {
+    const { stdout } = await sshExec(
+      node,
+      `sh -c ${shellSingleQuote(buildHttpBatchScript(commands))}`,
+      (clampedTimeoutSec + 2) * 1000,
+      {
+        signal,
+        encoding: "latin1",
+        maxOutputBytes: (requests.length + 1) * MAX_BATCH_RESPONSE_BYTES,
+      },
+    );
+    return parseHttpBatch(stdout, requests.length);
+  } catch {
+    return requests.map(() => null);
   }
 }
 

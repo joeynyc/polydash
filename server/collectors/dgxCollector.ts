@@ -857,6 +857,7 @@ export class DgxCollector implements NodeCollector {
   private slowInFlight = false;
   private slowAbort: AbortController | null = null;
   private coreAbort: AbortController | null = null;
+  private sshBatchAbort: AbortController | null = null;
 
   constructor(
     config: NodeConfig,
@@ -881,6 +882,10 @@ export class DgxCollector implements NodeCollector {
     if (this.coreAbort) {
       this.coreAbort.abort();
       this.coreAbort = null;
+    }
+    if (this.sshBatchAbort) {
+      this.sshBatchAbort.abort();
+      this.sshBatchAbort = null;
     }
     if (this.slowAbort) {
       this.slowAbort.abort();
@@ -1109,8 +1114,15 @@ export class DgxCollector implements NodeCollector {
 
     const coreCtrl = new AbortController();
     this.coreAbort = coreCtrl;
+    const batchCtrl = new AbortController();
+    this.sshBatchAbort = batchCtrl;
 
     try {
+      const sshBatch = this.engineProbe.startSshBatch(
+        cfg,
+        this.slowCache.listeningPorts,
+        batchCtrl.signal,
+      );
       const fastRes = await this.execScript(
         cfg,
         FAST_POLL_SCRIPT,
@@ -1299,6 +1311,7 @@ export class DgxCollector implements NodeCollector {
           this.slowCache.listeningPorts,
           this.slowCache.rawContainers,
           reachableHost,
+          sshBatch,
         );
       } catch {
         httpEngines = [];
@@ -1429,6 +1442,12 @@ export class DgxCollector implements NodeCollector {
         })),
       };
       return this.lastSnapshot;
+    } finally {
+      // Stop a batch that outlived its poll (failed core, superseded config)
+      batchCtrl.abort();
+      if (this.sshBatchAbort === batchCtrl) {
+        this.sshBatchAbort = null;
+      }
     }
   }
 
