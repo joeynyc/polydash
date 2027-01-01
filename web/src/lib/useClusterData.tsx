@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   getNodeStaleThresholdMs,
   NODE_STALE_MS,
@@ -259,13 +260,15 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
 
   const commitTransition = useCallback((transition: ClusterStreamTransition) => {
     streamStateRef.current = transition.state;
+    // A hidden page keeps the stream state current but renders nothing; onVisibilityChange catches up.
+    const hidden = document.hidden;
     if (transition.visibleChanged) {
-      setRawSnapshot(transition.state.visibleSnapshot);
+      if (!hidden) setRawSnapshot(transition.state.visibleSnapshot);
       if (transition.accepted) {
         setError(null);
       }
     }
-    if (transition.freshnessAdvanced) {
+    if (transition.freshnessAdvanced && !hidden) {
       setLastReceivedAt(transition.state.lastReceivedAt);
     }
     if (transition.promoteLive) {
@@ -706,10 +709,10 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
 
     // Freshness ticker every 2.5s + single-flight HTTP fallback & reconnect if WS is down
     // or accepted snapshot data stops advancing (pings/activity/rejected frames never suppress fallback).
-    const ticker = window.setInterval(() => {
+    const tick = () => {
       if (authRequiredRef.current) return;
       const now = Date.now();
-      setNowTick(now);
+      if (!document.hidden) setNowTick(now);
       const ws = wsRef.current;
       const streamState = streamStateRef.current;
       const thresholdMs = Math.max(10_000, streamState.pollIntervalMs * 3.5);
@@ -749,9 +752,27 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
         // keep single-flight HTTP fallback active.
         void fetchSnapshotHttp();
       }
-    }, 2500);
+    };
+    const ticker = window.setInterval(tick, 2500);
+
+    // Commit what arrived while hidden in one synchronous render, before the browser paints.
+    const onVisibilityChange = () => {
+      if (document.hidden) return;
+      const { visibleSnapshot, lastReceivedAt } = streamStateRef.current;
+      flushSync(() => {
+        if (visibleSnapshot) {
+          setRawSnapshot(visibleSnapshot);
+          setLastReceivedAt(lastReceivedAt);
+        }
+        tick();
+      });
+      // Do not make a returning viewer wait out the reconnect backoff (up to 10 s, more if timers were throttled).
+      if (reconnectTimerRef.current !== null) void connect();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(ticker);
       stopRealtime();
     };
