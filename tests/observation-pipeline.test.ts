@@ -18,14 +18,27 @@ import type {
   TpGroup,
 } from "../shared/types.ts";
 import { ConfigStore } from "../server/config.ts";
+import { DgxCollector } from "../server/collectors/dgxCollector.ts";
+import { EngineProbe } from "../server/collectors/engineProbe.ts";
+import { LuceboxCollector } from "../server/collectors/luceboxCollector.ts";
+import { MacCollector } from "../server/collectors/macCollector.ts";
+import type { NodeCollector } from "../server/collectors/collectorInterface.ts";
 import { createDemoCluster } from "../server/demoFixture.ts";
+import { createAgentApiRouter } from "../server/routes/agentApi.ts";
+import type { ActivityStore } from "../server/store/activityStore.ts";
 import { ClusterManager } from "../server/store/clusterManager.ts";
 import { EnergyStore } from "../server/store/energyStore.ts";
+import type { HistoryStore } from "../server/store/historyStore.ts";
+import type { TokenStore } from "../server/store/tokenStore.ts";
+import { WsSnapshotBroadcaster } from "../server/wsStream.ts";
 
 interface ManagerInternals {
   createCollector(node: NodeConfig): unknown;
   safePublishSnapshot(broadcastToClients: boolean): void;
   isolatedNodes: WeakMap<NodeSnapshot, NodeSnapshot>;
+  tokenStore: TokenStore;
+  historyStore: HistoryStore;
+  activityStore: ActivityStore;
   pricingStore: {
     catalog: Record<string, OpenRouterRateEntry>;
     fetchedAt: number | null;
@@ -349,12 +362,24 @@ test("deferring client snapshots changes no broadcast, read, event or stored fil
         } else if (step === 1708) {
           r.config.addNode(configs.find((c) => c.id === "studio-1"));
           r.manager.syncCollectors();
+        } else if (step === 1155) {
+          // Stores change outside any poll, with nobody finishing the waiting snapshot first
+          r.hooks.activityStore.push({
+            severity: "info",
+            nodeId: null,
+            nodeName: null,
+            category: "system",
+            message: "changed outside a poll",
+          });
+          r.hooks.historyStore.removeNode("spark-3");
+          r.hooks.tokenStore.recordFleetThroughput(5000, 50_000, 6, Date.now());
+          r.hooks.tokenStore.removeNode("spark-3");
         } else if (step % 800 === 7) {
           // A background price refresh lands between two polls
           r.hooks.pricingStore.catalog = { "vendor/model": rate(step) };
           r.hooks.pricingStore.fetchedAt = Date.now();
         }
-        if (step % 100 < 9 || step === 1345) {
+        if (step % 100 < 9 || step === 1155 || step === 1345) {
           r.record("read", r.manager.getLastSnapshot());
         }
       }
@@ -381,5 +406,175 @@ test("deferring client snapshots changes no broadcast, read, event or stored fil
     internals.createCollector = createCollector;
     mock.timers.reset();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("published snapshots stay read-only for every consumer", () => {
+  const { clusterManager, configStore } = createDemoCluster();
+  const first = deepFreeze(structuredClone(clusterManager.getLastSnapshot()));
+  const second = structuredClone(first);
+  second.generatedAt += 2500;
+  for (const node of second.nodes) Object.assign(node, sampleNode(node, 2, second.generatedAt));
+  deepFreeze(second);
+
+  const stream = new WsSnapshotBroadcaster({ getFallbackSnapshot: () => first });
+  const sent: string[] = [];
+  const socket = () => ({
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (data: string) => void sent.push(data),
+  });
+  stream.addClient(socket(), 1);
+  stream.addClient(socket(), 2);
+  stream.broadcastSnapshot(first);
+  stream.broadcastSnapshot(second);
+  assert.ok(sent.some((m) => m.includes('"snapshot_delta"')));
+
+  const router = createAgentApiRouter({ getLastSnapshot: () => second }, configStore);
+  for (const url of ["/", "/nodes", "/nodes/spark-1", "/endpoints", "/placement"]) {
+    let body: unknown;
+    const req = { method: "GET", url, headers: {}, query: {} };
+    const res = {
+      setHeader() {},
+      status: () => res,
+      json: (value: unknown) => void (body = value),
+    };
+    router(req as never, res as never, (err?: unknown) => {
+      body = { error: String(err ?? "no route") };
+    });
+    assert.ok(body, url);
+    assert.equal((body as { error?: string }).error, undefined, url);
+  }
+});
+
+test("collectors replace published snapshots instead of editing them", async (t) => {
+  let now = Date.UTC(2026, 11, 31, 12, 0, 0);
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(Math, "random", () => 0);
+  const engine = demoFleet().nodes[2].engines[1];
+  const probe = new EngineProbe();
+  t.mock.method(probe, "probeNodeEngines", async () => [structuredClone(engine)]);
+
+  let polls = 0;
+  let down = false;
+  let slowDown = false;
+  const reply = (lines: string[]) => ({
+    stdout: lines.join("\n"),
+    stderr: "",
+    code: 0,
+    durationMs: 5,
+  });
+  const fail = (): never => {
+    throw new Error("connect ECONNREFUSED 192.0.2.10");
+  };
+  const config = (platform: NodeConfig["platform"]): NodeConfig => ({
+    id: "node-1",
+    name: "Node 1",
+    platform,
+    host: "192.0.2.10",
+    connection: platform === "lucebox" ? "http" : "ssh",
+    enabled: true,
+    order: 0,
+  });
+  const collectors: Record<string, NodeCollector> = {
+    dgx: new DgxCollector(config("dgx-spark"), probe, async (_script, _timeout, kind) => {
+      if (down) fail();
+      if (kind === "slow") {
+        if (slowDown) fail();
+        return reply([
+          "===STATIC===",
+          `HOSTNAME|node-${polls}`,
+          "===PORTS===",
+          `LISTEN 0 128 0.0.0.0:${8000 + polls} 0.0.0.0:* users:(("vllm",pid=7,fd=3))`,
+        ]);
+      }
+      return reply([
+        "===GPU===",
+        `0, GPU-1111, NVIDIA GB10, ${polls}, 35, 58, 88.5, 88.0, 140.0, 2100, 2400, 2100, P0, 5, 5, 16, 16, 0x0, 131072, 16384, 114688`,
+        "===MEMINFO===",
+        "MemTotal: 134217728 kB",
+        `MemAvailable: ${110000000 - polls} kB`,
+        "===STAT===",
+        `cpu  ${100 * polls} 0 50 ${1000 * polls} 0 0 0 0 0 0`,
+        "===LOAD===",
+        "0.50 0.40 0.30 1/200 1234",
+        "===UPTIME===",
+        `${3600 + polls}.00 7200.00`,
+      ]);
+    }),
+    mac: new MacCollector(config("apple-silicon"), probe, async (_script, _timeout, kind) => {
+      if (down) fail();
+      if (kind === "mactop") {
+        return reply([
+          JSON.stringify({
+            soc_metrics: { total_power: 90 + polls, gpu_power: 60, gpu_temp: 58 },
+            cpu_usage: 18,
+            gpu_usage: 50 + polls,
+            system_info: { name: "Apple M3 Ultra", core_count: 32, gpu_core_count: 80 },
+          }),
+        ]);
+      }
+      if (kind === "slow") {
+        if (slowDown) fail();
+        return reply([
+          "===STATIC===",
+          `HOSTNAME|node-${polls}`,
+          "===LSOF===",
+          `mlx 5101 ops 8u IPv4 0x1 0t0 TCP *:${8000 + polls} (LISTEN)`,
+        ]);
+      }
+      return reply([
+        "===VMSTAT===",
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+        `Pages free: ${100000 + polls}.`,
+        "Pages active: 200000.",
+        "===MEMSIZE===",
+        "137438953472",
+        "===LOAD===",
+        "{ 1.20 1.10 0.90 }",
+      ]);
+    }),
+    lucebox: new LuceboxCollector(config("lucebox"), async (_host, port, urlPath) => {
+      if (down) return null;
+      const body =
+        urlPath === "/v1/models"
+          ? { object: "list", data: [{ id: `model-${polls}`, object: "model" }] }
+          : { status: "ok" };
+      return {
+        status: port === 7744 || urlPath !== "/v1/residency" ? 200 : 404,
+        contentType: "application/json",
+        server: "LuceboxPrivateAPI/0.1",
+        body: JSON.stringify(body),
+      };
+    }),
+  };
+
+  const platforms: Record<string, NodeConfig["platform"]> = {
+    dgx: "dgx-spark",
+    mac: "apple-silicon",
+    lucebox: "lucebox",
+  };
+  for (const [name, collector] of Object.entries(collectors)) {
+    const published: Array<{ snapshot: NodeSnapshot; json: string }> = [];
+    const statuses = new Set<string>();
+    for (let i = 0; i < 24; i++) {
+      polls += 1;
+      // Healthy, unreachable until offline, back without slow data until that expires, healthy
+      down = i >= 6 && i < 12;
+      slowDown = i >= 14 && i < 18;
+      if (i === 20) collector.updateConfig({ ...config(platforms[name]), name: "Renamed" });
+      now += i >= 6 && i < 18 ? 40_000 : 11_000;
+      await collector.poll();
+      await new Promise((resolve) => setImmediate(resolve));
+      const snapshot = collector.getLastSnapshot();
+      statuses.add(snapshot.status);
+      published.push({ snapshot, json: JSON.stringify(snapshot) });
+      for (const entry of published) {
+        assert.ok(JSON.stringify(entry.snapshot) === entry.json, `${name} poll ${i}`);
+      }
+    }
+    assert.deepEqual([...statuses].sort(), ["offline", "online"], name);
+    assert.ok(new Set(published.map((p) => p.snapshot)).size >= 20, name);
+    collector.dispose();
   }
 });

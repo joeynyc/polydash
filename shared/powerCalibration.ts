@@ -526,9 +526,6 @@ function nearestRankQuantile(sorted: readonly number[], q: number): number {
   return sorted[idx];
 }
 
-/** Support summaries by ring array: a new sample replaces the ring, never mutates it. */
-const supportByRing = new WeakMap<readonly number[], CalibrationSupportSummary>();
-
 /**
  * Evaluates recent sensor load support from the bounded 128-sample ring buffer.
  * Computes trimmed `[p05, p95]` support range and requires repeated distinct-load support:
@@ -552,9 +549,6 @@ export function evaluateCalibrationSupport(
     };
   }
 
-  const known = supportByRing.get(recentSensorSamples);
-  if (known) return known;
-
   const sorted = [...recentSensorSamples].sort((a, b) => a - b);
   const p05 = nearestRankQuantile(sorted, 0.05);
   const p10 = nearestRankQuantile(sorted, 0.1);
@@ -574,7 +568,7 @@ export function evaluateCalibrationSupport(
     p10ToP90SpreadW >= CALIBRATION_MIN_SPREAD_W &&
     bandSpreadW >= CALIBRATION_MIN_SPREAD_W;
 
-  const summary: CalibrationSupportSummary = {
+  return {
     count,
     trainedMinSensorW: round1(p05),
     trainedMaxSensorW: round1(p95),
@@ -584,8 +578,6 @@ export function evaluateCalibrationSupport(
     p10ToP90SpreadW: round1(p10ToP90SpreadW),
     hasSufficientSupport,
   };
-  supportByRing.set(recentSensorSamples, summary);
-  return summary;
 }
 
 // ---------------------------------------------------------------------------

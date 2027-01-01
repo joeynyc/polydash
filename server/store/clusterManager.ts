@@ -383,7 +383,7 @@ export class ClusterManager {
   private engineProbe = new EngineProbe();
   private historyStore: HistoryStore;
   private pricingStore: PricingStore;
-  private tokenStore: TokenStore;
+  private tokenStoreBehindGate: TokenStore;
   private activityStore: ActivityStore;
   private energyStore: EnergyStore;
   private comparisonStore: ComparisonStore;
@@ -403,7 +403,10 @@ export class ClusterManager {
   private running = false;
   private bootstrapped = false;
   private lastSnapshot: ClusterSnapshot | null = null;
-  /** Builds the client snapshot of the latest observation; run on broadcast or first read. */
+  /**
+   * Adds the token tables to the latest observation's snapshot, on broadcast or first use.
+   * Reads nothing mutable except `tokenStore`, whose accessor always runs it first.
+   */
   private pendingAssembly: (() => ClusterSnapshot) | null = null;
   /** One deep copy per completed poll, keyed by the (replaced, never mutated) collector snapshot. */
   private isolatedNodes = new WeakMap<NodeSnapshot, NodeSnapshot>();
@@ -449,7 +452,7 @@ export class ClusterManager {
     this.pricingStore = new PricingStore(
       pricingFilePath ? { filePath: pricingFilePath } : undefined,
     );
-    this.tokenStore = new TokenStore({
+    this.tokenStoreBehindGate = new TokenStore({
       ...(tokensFilePath ? { filePath: tokensFilePath } : {}),
       getPricingOverrides: () => this.pricingStore.getRates(),
     });
@@ -487,6 +490,20 @@ export class ClusterManager {
       lifetimeEnergy: this.energyStore.getLifetimeMeasuredKwh(),
     });
     this.bootstrapped = true;
+  }
+
+  /**
+   * The only way to the token store. A snapshot still waiting for its token tables is finished
+   * before the store is handed out, so no caller can change what that snapshot reports.
+   */
+  private get tokenStore(): TokenStore {
+    this.materializeSnapshot();
+    return this.tokenStoreBehindGate;
+  }
+
+  private set tokenStore(store: TokenStore) {
+    this.materializeSnapshot();
+    this.tokenStoreBehindGate = store;
   }
 
   private seedFleetPeaksFromHistory(): void {
@@ -587,8 +604,6 @@ export class ClusterManager {
    *   are disposed & recreated cleanly so telemetry from different machines never mixes (H11).
    */
   syncCollectors(): void {
-    // Removing or retargeting nodes rewrites store state the last observation still has to report
-    this.materializeSnapshot();
     const allConfigNodes = this.configStore.getNodes();
     const allConfigIds = new Set(allConfigNodes.map((n) => n.id));
     const desiredNodes = allConfigNodes.filter((n) => n.enabled);
@@ -668,7 +683,7 @@ export class ClusterManager {
       }
     }
     this.syncPowerMeters();
-    if (unlockedOnSync && this.lastSnapshot !== null) {
+    if (unlockedOnSync && this.materializeSnapshot() !== null) {
       this.safePublishSnapshot(false);
     }
   }
@@ -796,7 +811,7 @@ export class ClusterManager {
       this.configStore.getNodes(),
     );
 
-    if (metersChanged && this.lastSnapshot !== null) {
+    if (metersChanged && this.materializeSnapshot() !== null) {
       this.safePublishSnapshot(false);
     }
   }
@@ -1223,13 +1238,14 @@ export class ClusterManager {
       .filter((s): s is PowerMeterSnapshot => Boolean(s))
       .map((s) => structuredClone(s));
 
+    // Nobody asked for the previous snapshot and this observation replaces it
+    this.pendingAssembly = null;
     const assemble = this.observeNodes(nodes, broadcastToClients, powerMeters);
     if (!broadcastToClients) {
       this.pendingAssembly = assemble;
       return;
     }
 
-    this.pendingAssembly = null;
     const clusterSnapshot = assemble();
     this.lastSnapshot = clusterSnapshot;
     for (const listener of this.snapshotListeners) {
@@ -1802,8 +1818,8 @@ export class ClusterManager {
 
   /**
    * Records one observation in every store (history, tokens, energy, comparisons, badges,
-   * activity). Output-only parts are left to the returned closure, which must run before
-   * anything else changes the stores.
+   * activity). The returned closure adds the token tables, which are costly to copy; every
+   * other part is captured here.
    */
   private observeNodes(
     nodes: NodeSnapshot[],
@@ -2134,6 +2150,8 @@ export class ClusterManager {
           delete eng.tokenCounterEpochId;
         }
       }
+
+      node.recentHistory = this.historyStore.getRecentNodeHistory(node.id, 60);
     }
 
     // Emit clean recovery activity events for alerts that cleared (M9)
@@ -2195,10 +2213,8 @@ export class ClusterManager {
     this.emitAchievementUnlockActivity(newlyUnlocked);
     const pricing = this.pricingStore.capture();
     const activity = this.activityStore.getEvents(100);
+    const achievementsSummary = this.achievementStore.getCompactSummary();
     return () => {
-      for (const node of nodes) {
-        node.recentHistory = this.historyStore.getRecentNodeHistory(node.id, 60);
-      }
       const tokenRows = this.tokenStore.getRows();
       return {
         version: APP_VERSION,
@@ -2216,7 +2232,7 @@ export class ClusterManager {
           pricing,
         ),
         activity,
-        achievementsSummary: this.achievementStore.getCompactSummary(),
+        achievementsSummary,
       };
     };
   }

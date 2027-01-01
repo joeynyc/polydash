@@ -297,10 +297,6 @@ export class AchievementStore {
   private lastPricingOverridesRef: PricingRateOverrides | null | undefined =
     undefined;
   private lastPricingOverridesSig = "";
-  private lastDateMerge: {
-    inputs: unknown[];
-    merged: ReturnType<typeof mergeBoundedActiveUtcDates>;
-  } | null = null;
 
   private persistTimer: NodeJS.Timeout | null = null;
   private dirty = false;
@@ -452,32 +448,15 @@ export class AchievementStore {
     const prevPrefixDays = this.state.streakPrefixDays ?? 0;
     const prevPrefixBeforeDate = this.state.streakPrefixBeforeDate ?? null;
 
-    // Token counters move on every poll, the day list about once a day: reuse the last merge
-    // while every input is unchanged.
-    const inputs = [
-      prevDates,
-      prevPrefixDays,
-      prevPrefixBeforeDate,
-      prevBest,
+    const merged = mergeBoundedActiveUtcDates({
+      existingDates: prevDates,
+      incomingDates: dates,
+      existingPrefixDays: prevPrefixDays,
+      existingPrefixBeforeDate: prevPrefixBeforeDate,
       todayUtcDate,
-      ...dates,
-    ];
-    const last = this.lastDateMerge;
-    const merged =
-      last &&
-      last.inputs.length === inputs.length &&
-      last.inputs.every((v, i) => v === inputs[i])
-        ? last.merged
-        : mergeBoundedActiveUtcDates({
-            existingDates: prevDates,
-            incomingDates: dates,
-            existingPrefixDays: prevPrefixDays,
-            existingPrefixBeforeDate: prevPrefixBeforeDate,
-            todayUtcDate,
-            previousBestStreakDays: prevBest,
-            maxRetainedDates: ACHIEVEMENT_MAX_ACTIVE_UTC_DATES,
-          });
-    this.lastDateMerge = { inputs, merged };
+      previousBestStreakDays: prevBest,
+      maxRetainedDates: ACHIEVEMENT_MAX_ACTIVE_UTC_DATES,
+    });
 
     const datesChanged =
       merged.activeDates.length !== prevDates.length ||
