@@ -48,6 +48,7 @@ interface CounterBaseline {
   prompt: number | null;
   cached: number | null;
   output: number | null;
+  lastModel?: string;
   cachedMetricSource?: string | null;
   counterSource?: string | null;
   counterSources?: EngineTokenCounterSources;
@@ -525,6 +526,7 @@ function cloneCounterBaseline(b: CounterBaseline): CounterBaseline {
     prompt: b.prompt,
     cached: b.cached,
     output: b.output,
+    ...(b.lastModel ? { lastModel: b.lastModel } : {}),
     ...(b.cachedMetricSource ? { cachedMetricSource: b.cachedMetricSource } : {}),
     ...(b.counterSource ? { counterSource: b.counterSource } : {}),
     ...(b.counterSources ? { counterSources: { ...b.counterSources } } : {}),
@@ -1579,6 +1581,7 @@ export class TokenStore {
       prev.prompt !== next.prompt ||
       prev.cached !== next.cached ||
       prev.output !== next.output ||
+      (prev.lastModel ?? null) !== (next.lastModel ?? null) ||
       (prev.cachedMetricSource ?? null) !== (next.cachedMetricSource ?? null) ||
       (prev.counterSource ?? null) !== (next.counterSource ?? null) ||
       JSON.stringify(prev.counterSources ?? null) !==
@@ -1830,6 +1833,10 @@ export class TokenStore {
           if (!b || typeof b !== "object") continue;
           const norm = normalizeBaselineKey(k);
           if (norm.migrated) this.markDirty();
+          const lastModel =
+            typeof b.lastModel === "string" && b.lastModel.trim().length > 0
+              ? b.lastModel.trim()
+              : undefined;
           const cachedMetricSource =
             typeof b.cachedMetricSource === "string" &&
             b.cachedMetricSource.trim().length > 0
@@ -1847,6 +1854,7 @@ export class TokenStore {
             prompt: sanitizeCounter(b.prompt),
             cached: sanitizeCounter(b.cached),
             output: sanitizeCounter(b.output),
+            ...(lastModel ? { lastModel } : {}),
             ...(cachedMetricSource ? { cachedMetricSource } : {}),
             ...(counterSource ? { counterSource } : {}),
             ...(counterSources ? { counterSources } : {}),
@@ -7844,6 +7852,165 @@ export class TokenStore {
     const rowKey = `${nodeId}::${engine.backend}::${attributedModel}`;
     let prev = this.engineBaselines.get(engBaseKey);
 
+    // Verified one-time baseline handoff when an existing running Tundra server
+    // previously misclassified as `vllm` on the exact same (nodeId, engineId) is
+    // upgraded to `backend: "tundra"`. Requires:
+    //  1. Compatible metric source/epoch (rejects genuine vLLM's
+    //     `prompt_tokens_cached_total`, non-Prometheus counterSource, or perfHistory)
+    //  2. Strict latest-model ownership on `vllmBaseKey` (never inherits a stale
+    //     or ambiguous historical model when another model ran more recently on
+    //     the same port)
+    //  3. Overlapping monotonic non-decreasing counters (P1).
+    if (!prev && engine.backend === "tundra") {
+      const rawId = engine.id || `${nodeId}:${engine.port ?? engine.backend}`;
+      const vllmBaseKey = `${nodeId}::${rawId}::${VLLM_FAMILY_KEY}`;
+      const vllmPrev = this.engineBaselines.get(vllmBaseKey);
+      if (vllmPrev) {
+        const prevCachedSrc = vllmPrev.cachedMetricSource ?? null;
+        const compatibleSource =
+          (prevCachedSrc === null ||
+            prevCachedSrc === "prefix_cache_hits_total") &&
+          (vllmPrev.counterSource === undefined ||
+            vllmPrev.counterSource === null ||
+            vllmPrev.counterSource === "prometheus") &&
+          !vllmPrev.perfHistory;
+
+        const candidateModels = new Set<string>([attributedModel]);
+        if (
+          engine.servedModel &&
+          (attributedModel === engine.model ||
+            attributedModel === engine.servedModel)
+        ) {
+          candidateModels.add(engine.servedModel);
+        }
+
+        const ownedRows = Array.from(this.rows.entries()).filter(
+          ([rk]) =>
+            rk.startsWith(`${nodeId}::`) &&
+            this.isRowOwnedBy(rk, vllmBaseKey),
+        );
+        const matchingVllmRows = ownedRows.filter(
+          ([rk, row]) =>
+            rk.startsWith(`${nodeId}::vllm::`) &&
+            candidateModels.has(row.model),
+        );
+
+        let ownsLatestModel = false;
+        if (matchingVllmRows.length > 0) {
+          if (vllmPrev.lastModel) {
+            ownsLatestModel =
+              candidateModels.has(vllmPrev.lastModel) &&
+              matchingVllmRows.some(([, r]) => r.model === vllmPrev.lastModel);
+          } else if (ownedRows.length === 1) {
+            ownsLatestModel = true;
+          } else {
+            // Pre-PR persisted tokens.json without `lastModel` on a multi-model
+            // port: prefer endpoint-scoped current-epoch `pendingAggregateCredits`
+            // (cleared on epochReset) before falling back to aggregate row timestamps.
+            const pendingByTarget = this.pendingAggregateCredits.get(vllmBaseKey);
+            const currentEpochPending = pendingByTarget
+              ? Array.from(pendingByTarget.entries()).filter(
+                  ([, cred]) =>
+                    cred.prompt > 0 || cred.cached > 0 || cred.output > 0,
+                )
+              : [];
+
+            if (currentEpochPending.length > 0) {
+              const concretePending = currentEpochPending.filter(
+                ([model]) => model !== UNATTRIBUTED_MODEL_NAME,
+              );
+              if (concretePending.length === 1) {
+                const [pendingModel, pendingCred] = concretePending[0];
+                ownsLatestModel =
+                  (!pendingCred.backend || pendingCred.backend === "vllm") &&
+                  candidateModels.has(pendingModel) &&
+                  matchingVllmRows.some(([, r]) => r.model === pendingModel);
+              } else if (concretePending.length > 1) {
+                const matchingPending = concretePending.filter(
+                  ([model, cred]) =>
+                    (!cred.backend || cred.backend === "vllm") &&
+                    candidateModels.has(model) &&
+                    matchingVllmRows.some(([, r]) => r.model === model),
+                );
+                const otherPending = concretePending.filter(
+                  ([model, cred]) =>
+                    !(
+                      (!cred.backend || cred.backend === "vllm") &&
+                      candidateModels.has(model)
+                    ),
+                );
+                if (matchingPending.length > 0) {
+                  const maxMatchPendingTs = Math.max(
+                    ...matchingPending.map(([, c]) => c.lastSeenTs),
+                  );
+                  ownsLatestModel = otherPending.every(
+                    ([, c]) => maxMatchPendingTs > c.lastSeenTs,
+                  );
+                }
+              }
+            } else {
+              // No current-epoch pending credits: fall back to exclusively-owned
+              // row timestamps (never infer latest ownership from a shared row).
+              const exclusiveMatchingRows = matchingVllmRows.filter(
+                ([rk, row]) =>
+                  (this.rowOwners.get(rk)?.size ?? 0) === 1 &&
+                  row.lastUpdatedTs <= vllmPrev.lastSeenTs,
+              );
+              if (exclusiveMatchingRows.length > 0) {
+                const maxMatchingTs = Math.max(
+                  ...exclusiveMatchingRows.map(([, r]) => r.lastUpdatedTs),
+                );
+                const otherOwnedRows = ownedRows.filter(
+                  ([rk, row]) =>
+                    !(
+                      rk.startsWith(`${nodeId}::vllm::`) &&
+                      candidateModels.has(row.model)
+                    ),
+                );
+                ownsLatestModel = otherOwnedRows.every(([rk, r]) => {
+                  const isSharedOther = (this.rowOwners.get(rk)?.size ?? 0) > 1;
+                  if (isSharedOther) {
+                    return (
+                      maxMatchingTs > r.lastUpdatedTs ||
+                      maxMatchingTs === vllmPrev.lastSeenTs
+                    );
+                  }
+                  return maxMatchingTs > r.lastUpdatedTs;
+                });
+              }
+            }
+          }
+        }
+
+        const checks: Array<[number | null, number | null]> = [
+          [curP, vllmPrev.prompt],
+          [curC, vllmPrev.cached],
+          [curO, vllmPrev.output],
+        ];
+        const hasOverlap = checks.some(
+          ([cur, prior]) => cur !== null && prior !== null,
+        );
+        const isMonotonic = checks.every(
+          ([cur, prior]) => cur === null || prior === null || cur >= prior,
+        );
+        if (compatibleSource && ownsLatestModel && hasOverlap && isMonotonic) {
+          const inherited = cloneCounterBaseline(vllmPrev);
+          if (
+            inherited.cached === null &&
+            curC !== null &&
+            inherited.prompt !== null &&
+            curP !== null &&
+            curP === inherited.prompt
+          ) {
+            inherited.cached = curC;
+          }
+          prev = inherited;
+          this.engineBaselines.delete(vllmBaseKey);
+          this.markDirty();
+        }
+      }
+    }
+
     // Guard against full-counter recount spikes after 5k baseline eviction
     if (
       !prev &&
@@ -8349,10 +8516,18 @@ export class TokenStore {
       }
     }
 
+    const nextLastModel =
+      attribution !== "unattributed"
+        ? attributedModel
+        : !epochReset
+          ? prev?.lastModel
+          : undefined;
+
     this.setEngineBaseline(engBaseKey, {
       prompt: p.nextBaseline,
       cached: c.nextBaseline,
       output: o.nextBaseline,
+      ...(nextLastModel ? { lastModel: nextLastModel } : {}),
       ...(nextCachedMetricSource
         ? { cachedMetricSource: nextCachedMetricSource }
         : {}),

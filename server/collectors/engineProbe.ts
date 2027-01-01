@@ -63,6 +63,7 @@ const ENGINE_PROCESS_HINTS = [
   "helios",
   "nemochonk",
   "strata",
+  "tundra",
   "splash",
   "mtplx",
   "kaillm",
@@ -472,6 +473,26 @@ function hasLuceboxModelsOwner(
   if (!isValidLuceboxModelsJson(modelsJson)) return false;
   return (modelsJson!.data as Record<string, unknown>[]).some(
     (m) => String(m.owned_by ?? "").trim().toLowerCase() === "luce",
+  );
+}
+
+function isTundraProcess(procLower: string): boolean {
+  return (
+    procLower === "tundra" ||
+    (procLower.startsWith("tundra-") && !procLower.startsWith("tundra-vision")) ||
+    procLower.endsWith("/tundra") ||
+    procLower.endsWith("/tundra-server")
+  );
+}
+
+function hasTundraServerHeader(
+  res: HttpProbeResponse | null | undefined,
+): boolean {
+  return Boolean(
+    res &&
+      !isHtmlResponse(res) &&
+      typeof res.server === "string" &&
+      /^tundra(?:\b|\/|$)/i.test(res.server.trim()),
   );
 }
 
@@ -1839,6 +1860,82 @@ export function containerOwnsPort(c: ContainerInfo, port: number | null): boolea
   return extractCommandListenPorts(c.command).includes(port);
 }
 
+function isTundraVisionContainer(c: ContainerInfo): boolean {
+  const name = c.name.toLowerCase();
+  const image = c.image.toLowerCase();
+  const cmd = c.command.toLowerCase();
+  return (
+    /(?:^|[\s/:_-])tundra-vision(?:$|[\s/:_-])/.test(name) ||
+    /(?:^|[\s/:_-])tundra-vision(?:$|[\s/:_-])/.test(image) ||
+    /(?:^|[\s/])tundra-vision(?:\s|$)/.test(cmd)
+  );
+}
+
+function isTundraContainerCommand(command: string): boolean {
+  const trimmed = stripOuterQuotes(command.trim());
+  if (!trimmed) return false;
+  const tokens: string[] = [];
+  const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(trimmed)) !== null) {
+    const tok = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (tok) tokens.push(tok);
+  }
+  if (tokens.length === 0) return false;
+
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const flag = tokens[i].toLowerCase();
+    if (flag === "-c" || flag === "-lc") {
+      if (isTundraContainerCommand(tokens[i + 1])) return true;
+    }
+  }
+
+  const argv0 = tokens[0].toLowerCase();
+  if (/(?:^|\/)tundra-vision$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-[a-z0-9._-]*tp-probe$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra(?:-server|-(?!vision\b)[a-z0-9._-]+)?$/.test(argv0)) {
+    return true;
+  }
+  if (/(?:^|\/)python[0-9.]*$/.test(argv0)) {
+    if (/--engine(?:\s+|=)strata(?:\s|$)/i.test(trimmed)) return false;
+    if (
+      /(?:^|\s)\S*\/tundra\/terminal\/(?:strata|tundra)\.py(?:\s|$)/i.test(
+        trimmed,
+      ) &&
+      /(?:^|\s)serve(?:\s|$)/i.test(trimmed)
+    ) {
+      return true;
+    }
+    if (
+      /(?:^|\s)serve\.server(?:\s|$)/i.test(trimmed) &&
+      (argv0.includes("/tundra/") ||
+        /--engine(?:\s+|=)tundra(?:\s|$)/i.test(trimmed))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTundraContainer(c: ContainerInfo): boolean {
+  if (isTundraVisionContainer(c)) return false;
+  const name = c.name.toLowerCase();
+  const image = c.image.toLowerCase();
+  if (
+    /(?:^|[\s/:_-])tundra-[a-z0-9._-]*tp-probe(?:$|[\s/:_-])/.test(name) ||
+    /(?:^|[\s/:_-])tundra-[a-z0-9._-]*tp-probe(?:$|[\s/:_-])/.test(image)
+  ) {
+    return false;
+  }
+  if (
+    /(?:^|[\s/:_-])tundra(?:$|[\s/:_.-])/.test(name) ||
+    /(?:^|[\s/:_-])tundra(?:$|[\s/:_.-])/.test(image)
+  ) {
+    return true;
+  }
+  return isTundraContainerCommand(c.command);
+}
+
 /**
  * Verify that a running container matches `backend` before attributing
  * container-derived TP head or slot metadata to an HTTP engine (P1-10, P2-1).
@@ -1865,6 +1962,8 @@ export function containerMatchesBackend(
       return isKaiLlmContainer(c);
     case "strata":
       return /strata/.test(haystack);
+    case "tundra":
+      return isTundraContainer(c);
     case "splash":
       return /(?:^|[\s/:_-])splash(?:-server)?(?:$|[\s/:_-])/.test(haystack);
     case "mtplx":
@@ -1929,7 +2028,9 @@ export function resolveUniquePortContainer(
   const infCandidates = running.filter(
     (c) =>
       !containerHasExplicitOtherPort(c, port) &&
+      !isTundraVisionContainer(c) &&
       (isKaiLlmContainer(c) ||
+        isTundraContainer(c) ||
         /tensorfold|vllm|sglang|llama|ollama|dsv41|ds41|muse|hyperflare|flare|strata|nemochonk|\bsplash\b|\bmtplx\b/i.test(
           `${c.name} ${c.image} ${c.command}`,
         )),
@@ -2081,6 +2182,193 @@ export function applyKaiLlmGgufModelName(
   if (eng.perModelTokens) {
     eng.perModelTokens = eng.perModelTokens.map((mt) =>
       isGenericKaiLlmModelId(mt.model) ? { ...mt, model: resolved } : mt,
+    );
+  }
+  return true;
+}
+
+const TUNDRA_PRIMARY_MODEL_FLAGS = new Set([
+  "--native",
+  "--model",
+  "-m",
+  "--model-path",
+]);
+
+function isAuxiliaryGgufBasename(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return /^(?:mmproj|draft|dflash|cvec|steering|control[-_]?vector|tokenizer|lora|adapter)(?:$|[-_.0-9])/i.test(
+    lower,
+  );
+}
+
+/**
+ * Extract a clean human-readable model name from an explicit primary model
+ * flag (`--native`, `--model`, `-m`, `--model-path`) in a verified Tundra
+ * command line, stripping directory paths, `.gguf` extension, and multi-part
+ * shard suffixes (`-00001-of-00002`). Refuses positional/auxiliary `.gguf`
+ * arguments such as `--cvec`, `--ple-gguf`, `--draft-model`, or `--mmproj`.
+ */
+export function extractTundraGgufModelName(
+  command: string | null | undefined,
+): string | null {
+  if (!command || !command.trim()) return null;
+  const unwrapped = stripOuterQuotes(command.trim());
+  const tokens: string[] = [];
+  const tokenRe = /"([^"]+)"|'([^']+)'|([^\s;|&()]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(unwrapped)) !== null) {
+    const tok = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (tok) tokens.push(tok);
+  }
+
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const flag = tokens[i].toLowerCase();
+    if (flag === "-c" || flag === "-lc") {
+      const nested = extractTundraGgufModelName(tokens[i + 1]);
+      if (nested) return nested;
+    }
+  }
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0) {
+      const flag = tok.slice(0, eqIdx).toLowerCase();
+      if (TUNDRA_PRIMARY_MODEL_FLAGS.has(flag)) {
+        const parsed = normalizeGgufFilename(tok.slice(eqIdx + 1));
+        if (parsed && !isAuxiliaryGgufBasename(parsed)) return parsed;
+      }
+      continue;
+    }
+    if (TUNDRA_PRIMARY_MODEL_FLAGS.has(tok.toLowerCase()) && i + 1 < tokens.length) {
+      const parsed = normalizeGgufFilename(tokens[i + 1]);
+      if (parsed && !isAuxiliaryGgufBasename(parsed)) return parsed;
+      i++;
+    }
+  }
+
+  return null;
+}
+
+function splitModelTokens(raw: string): string[] {
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length > 0);
+}
+
+function hasOrderedWholeTokens(haystack: string[], needle: string[]): boolean {
+  if (needle.length === 0) return false;
+  let pos = 0;
+  for (const tok of haystack) {
+    if (tok === needle[pos]) {
+      pos += 1;
+      if (pos === needle.length) return true;
+    }
+  }
+  return false;
+}
+
+function matchesPrefixAtBoundary(resolved: string, alias: string): boolean {
+  const rLower = resolved.trim().toLowerCase();
+  const aLower = alias.trim().toLowerCase();
+  if (!aLower || !rLower.startsWith(aLower)) return false;
+  if (rLower.length === aLower.length) return true;
+  return /[^a-z0-9]/.test(rLower[aLower.length]);
+}
+
+function isShortTundraAliasForResolved(
+  servedModel: string,
+  resolved: string,
+  family: unknown,
+): boolean {
+  const s = servedModel.trim();
+  const r = resolved.trim();
+  if (!s || !r) return false;
+  if (isAuxiliaryGgufBasename(r)) return false;
+  if (s.toLowerCase() === r.toLowerCase()) return false;
+  if (s.length >= r.length) return false;
+  const normS = s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (normS.length < 3) return false;
+
+  if (matchesPrefixAtBoundary(r, s)) {
+    return true;
+  }
+
+  const rTokens = splitModelTokens(r);
+  const sTokens = splitModelTokens(s);
+  if (
+    sTokens.length > 0 &&
+    (sTokens.length >= 2 || sTokens[0].length >= 3) &&
+    hasOrderedWholeTokens(rTokens, sTokens)
+  ) {
+    return true;
+  }
+
+  if (typeof family === "string" && family.trim().toLowerCase() === s.toLowerCase()) {
+    const fam = family.trim();
+    const normFam = fam.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (normFam.length >= 3 && matchesPrefixAtBoundary(r, fam)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * When a `tundra` engine exposes a short config alias (such as `"qwen4"`)
+ * while its verified native GPU process/container specifies a more detailed
+ * `.gguf` weight filename (such as `"Qwen4-35B-A3B-FROST3.5"`), upgrade the
+ * display/accounting model name while preserving the routable API ID in
+ * `servedModel` / `servedModels` / `extra.servedModel`.
+ */
+export function applyTundraGgufModelName(
+  eng: EngineSnapshot,
+  commandOrModel: string | null | undefined,
+  options?: { isResolvedName?: boolean },
+): boolean {
+  if (eng.backend !== "tundra") return false;
+  const servedModel = typeof eng.model === "string" ? eng.model.trim() : "";
+  if (!servedModel) return false;
+  if (
+    eng.models.length > 1 ||
+    (eng.models.length === 1 && eng.models[0].trim() !== servedModel)
+  ) {
+    return false;
+  }
+  const resolved = options?.isResolvedName
+    ? (commandOrModel?.trim() || null)
+    : extractTundraGgufModelName(commandOrModel);
+  if (!resolved || !isShortTundraAliasForResolved(servedModel, resolved, eng.extra?.family)) {
+    return false;
+  }
+
+  const servedModels =
+    eng.models.length > 0 ? eng.models.slice() : [servedModel];
+  eng.servedModel = servedModel;
+  eng.servedModels = servedModels;
+  eng.extra = { ...(eng.extra ?? {}), servedModel };
+  eng.model = resolved;
+  eng.models = eng.models.map((m) => (m.trim() === servedModel ? resolved : m));
+  if (eng.residentModels) {
+    eng.residentModels = eng.residentModels.map((m) =>
+      m.trim() === servedModel ? resolved : m,
+    );
+  }
+  if (eng.activeModels) {
+    eng.activeModels = eng.activeModels.map((m) =>
+      m.trim() === servedModel ? resolved : m,
+    );
+  }
+  if (eng.currentlyActiveModels) {
+    eng.currentlyActiveModels = eng.currentlyActiveModels.map((m) =>
+      m.trim() === servedModel ? resolved : m,
+    );
+  }
+  if (eng.perModelTokens) {
+    eng.perModelTokens = eng.perModelTokens.map((mt) =>
+      mt.model.trim() === servedModel ? { ...mt, model: resolved } : mt,
     );
   }
   return true;
@@ -3156,6 +3444,8 @@ export class EngineProbe {
     let omlxModelsStatusJson: Record<string, unknown> | null = null;
     let strataMetricsJson: Record<string, unknown> | null = null;
     let strataStatusJson: Record<string, unknown> | null = null;
+    let tundraMetricsJson: Record<string, unknown> | null = null;
+    let tundraStatusJson: Record<string, unknown> | null = null;
     let splashStatusJson: Record<string, unknown> | null = null;
     let mtplxSnapshotJson: Record<string, unknown> | null = null;
     let mtplxSnapshotStatus: number | null = null;
@@ -3238,6 +3528,7 @@ export class EngineProbe {
         prom.hasPrefix("sushi:") ||
         prom.hasPrefix("mlx_serve:") ||
         prom.hasPrefix("strata:") ||
+        prom.hasPrefix("tundra:") ||
         prom.hasPrefix("splash_") ||
         prom.hasPrefix("nemochonk_") ||
         prom.hasPrefix("vllm:") ||
@@ -3250,6 +3541,7 @@ export class EngineProbe {
       procLower.includes("anemll") ||
       procLower.includes("localcode") ||
       procLower.includes("strata") ||
+      isTundraProcess(procLower) ||
       isSplashProcess(procLower) ||
       procLower.includes("mtplx") ||
       procLower.includes("nemochonk") ||
@@ -3272,6 +3564,7 @@ export class EngineProbe {
           owner === "anemll" ||
           owner === "ds41" ||
           owner === "strata" ||
+          owner === "tundra" ||
           owner === "splash" ||
           owner === "mtplx" ||
           owner === "kaillm" ||
@@ -3284,6 +3577,11 @@ export class EngineProbe {
       hasSplashServerHeader(healthOut.res) ||
       hasSplashServerHeader(modelsOut.res) ||
       hasSplashServerHeader(metricsOut.res) ||
+      hasTundraServerHeader(healthOut.res) ||
+      hasTundraServerHeader(modelsOut.res) ||
+      hasTundraServerHeader(metricsOut.res) ||
+      (jsonMetrics !== null &&
+        String(jsonMetrics.product ?? "").trim().toLowerCase() === "tundra") ||
       (healthJson !== null &&
         ("engine_pool" in healthJson ||
           "ane_bonded_compile_mode" in healthJson ||
@@ -3292,6 +3590,7 @@ export class EngineProbe {
             "kv_paged" in healthJson &&
             "max_slots" in healthJson) ||
           String(healthJson.service ?? "").toLowerCase() === "strata" ||
+          String(healthJson.service ?? "").toLowerCase() === "tundra" ||
           String(healthJson.status ?? "").toLowerCase() ===
             "engine_exit_overdue" ||
           String(healthJson.backend ?? "")
@@ -3528,32 +3827,64 @@ export class EngineProbe {
             "engine_exit_overdue") ||
         isSplashProcess(procLower));
 
+    const hasStrongTundraHttp =
+      (healthJson !== null &&
+        String(healthJson.service ?? "").toLowerCase() === "tundra") ||
+      (prom !== null && prom.hasPrefix("tundra:")) ||
+      (Array.isArray(modelsJson?.data) &&
+        modelsJson!.data.some(
+          (m) =>
+            isPlainObject(m) &&
+            String(m.owned_by ?? "").toLowerCase() === "tundra",
+        )) ||
+      (jsonMetrics !== null &&
+        String(jsonMetrics.product ?? "").trim().toLowerCase() === "tundra") ||
+      hasTundraServerHeader(healthOut.res) ||
+      hasTundraServerHeader(modelsOut.res) ||
+      hasTundraServerHeader(metricsOut.res);
+
+    const hasStrongStrataHttp =
+      (healthJson !== null &&
+        String(healthJson.service ?? "").toLowerCase() === "strata") ||
+      (prom !== null && prom.hasPrefix("strata:")) ||
+      (Array.isArray(modelsJson?.data) &&
+        modelsJson!.data.some(
+          (m) =>
+            isPlainObject(m) &&
+            String(m.owned_by ?? "").toLowerCase() === "strata",
+        ));
+
+    const hasStrongNemoChonkHttp =
+      (prom !== null && prom.hasPrefix("nemochonk_")) ||
+      (healthJson !== null &&
+        ("copy_draft_accepted_total" in healthJson ||
+          ("kv_capacity_tokens" in healthJson &&
+            "kv_paged" in healthJson &&
+            "max_slots" in healthJson)));
+
     const looksLikeNemoChonk =
       !looksLikeMtplx &&
       !looksLikeSplash &&
-      ((prom !== null && prom.hasPrefix("nemochonk_")) ||
-        (healthJson !== null &&
-          ("copy_draft_accepted_total" in healthJson ||
-            ("kv_capacity_tokens" in healthJson &&
-              "kv_paged" in healthJson &&
-              "max_slots" in healthJson))) ||
-        procLower.includes("nemochonk") ||
-        (matchedContainer !== null &&
-          containerMatchesBackend(matchedContainer, "nemochonk")));
+      (hasStrongNemoChonkHttp ||
+        (!hasStrongTundraHttp &&
+          !hasStrongStrataHttp &&
+          (procLower.includes("nemochonk") ||
+            (matchedContainer !== null &&
+              containerMatchesBackend(matchedContainer, "nemochonk")))));
+
+    const looksLikeTundra =
+      !looksLikeMtplx &&
+      !looksLikeSplash &&
+      !looksLikeNemoChonk &&
+      (hasStrongTundraHttp ||
+        (!hasStrongStrataHttp && isTundraProcess(procLower)));
 
     const looksLikeStrata =
       !looksLikeMtplx &&
       !looksLikeSplash &&
       !looksLikeNemoChonk &&
-      ((healthJson !== null &&
-        String(healthJson.service ?? "").toLowerCase() === "strata") ||
-        (prom !== null && prom.hasPrefix("strata:")) ||
-        (Array.isArray(modelsJson?.data) &&
-          modelsJson!.data.some(
-            (m) =>
-              isPlainObject(m) &&
-              String(m.owned_by ?? "").toLowerCase() === "strata",
-          )) ||
+      !looksLikeTundra &&
+      (hasStrongStrataHttp ||
         procLower === "strata" ||
         procLower.startsWith("strata-") ||
         procLower.endsWith("/strata"));
@@ -3572,6 +3903,7 @@ export class EngineProbe {
       !looksLikeMtplx &&
       !looksLikeSplash &&
       !looksLikeNemoChonk &&
+      !looksLikeTundra &&
       !looksLikeStrata && !looksLikeMlxServe && !looksLikeSushi &&
       (isKaiLlmProcess(procLower) ||
         directKaiLlmContainer ||
@@ -3591,6 +3923,7 @@ export class EngineProbe {
       !looksLikeMtplx &&
       !looksLikeSplash &&
       !looksLikeNemoChonk &&
+      !looksLikeTundra &&
       !looksLikeStrata &&
       !looksLikeMlxServe &&
       !looksLikeSushi &&
@@ -3645,6 +3978,7 @@ export class EngineProbe {
       !looksLikeNemoChonk &&
       !looksLikeMlxServe &&
       !looksLikeSushi &&
+      !looksLikeTundra &&
       !looksLikeStrata &&
       !looksLikeKaiLlm &&
       hasVllmMetrics;
@@ -3652,6 +3986,7 @@ export class EngineProbe {
       !looksLikeMtplx &&
       !looksLikeSplash &&
       !looksLikeNemoChonk &&
+      !looksLikeTundra &&
       !looksLikeStrata &&
       !looksLikeKaiLlm &&
       ((prom !== null && prom.hasPrefix("llamacpp:")) ||
@@ -3707,6 +4042,43 @@ export class EngineProbe {
         const parsedStatus = safeJsonObject(statusOut.res);
         if (isSplashStatusJson(parsedStatus)) {
           splashStatusJson = parsedStatus;
+        }
+      }
+    } else if (looksLikeTundra) {
+      tundraMetricsJson = safeJsonObject(metricsOut.res);
+      const authBlocked =
+        metricsOut.res?.status === 401 ||
+        metricsOut.res?.status === 403 ||
+        modelsOut.res?.status === 401 ||
+        modelsOut.res?.status === 403;
+      if (!authBlocked) {
+        const [statusOut, promOut] = await Promise.all([
+          this.fetchEndpoint(
+            node,
+            directHost,
+            target,
+            "/v1/status",
+            deadlineMs,
+          ),
+          prom === null
+            ? this.fetchEndpoint(
+                node,
+                directHost,
+                target,
+                "/metrics?format=prometheus",
+                deadlineMs,
+              )
+            : Promise.resolve({ res: null, via, directHostProbed: null }),
+        ]);
+        recordDirectHost(statusOut);
+        recordDirectHost(promOut);
+        if (statusOut.res || promOut.res) anyHttpReachable = true;
+        if (isHttp2xx(statusOut.res) || isHttp2xx(promOut.res)) {
+          anyHttp2xx = true;
+        }
+        tundraStatusJson = safeJsonObject(statusOut.res);
+        if (prom === null && isPrometheusResponse(promOut.res)) {
+          prom = parsePrometheusText(promOut.res!.body);
         }
       }
     } else if (looksLikeStrata) {
@@ -3881,6 +4253,8 @@ export class EngineProbe {
         omlxModelsStatusJson ||
         strataMetricsJson ||
         strataStatusJson ||
+        tundraMetricsJson ||
+        tundraStatusJson ||
         splashStatusJson ||
         mtplxSnapshotJson ||
         (looksLikeMtplx && jsonMetrics) ||
@@ -3909,6 +4283,8 @@ export class EngineProbe {
           ? "splash"
         : looksLikeNemoChonk
           ? "nemochonk"
+        : looksLikeTundra
+          ? "tundra"
         : looksLikeStrata
           ? "strata"
         : looksLikeKaiLlm
@@ -3966,6 +4342,7 @@ export class EngineProbe {
       !looksLikeTensorFold &&
       !looksLikeDs41Fast &&
       !looksLikeHyperflare &&
+      !looksLikeTundra &&
       !looksLikeStrata &&
       !looksLikeSushi &&
       !looksLikeMlxServe &&
@@ -4066,6 +4443,24 @@ export class EngineProbe {
         prom,
         metricsOut.res?.status ?? null,
         splashStatusJson,
+        containerName,
+        now,
+      );
+    } else if (looksLikeTundra) {
+      snapshot = this.parseTundra(
+        engineId,
+        node.id,
+        target.port,
+        via,
+        healthJson,
+        modelsJson,
+        prom,
+        tundraMetricsJson,
+        tundraStatusJson,
+        metricsOut.res?.status === 401 ||
+          metricsOut.res?.status === 403 ||
+          modelsOut.res?.status === 401 ||
+          modelsOut.res?.status === 403,
         containerName,
         now,
       );
@@ -5762,6 +6157,37 @@ export class EngineProbe {
     };
   }
 
+  private parseTundra(
+    engineId: string,
+    nodeId: string,
+    port: number,
+    via: EngineVia,
+    health: Record<string, unknown> | null,
+    modelsJson: Record<string, unknown> | null,
+    prom: PromRegistry | null,
+    metricsJson: Record<string, unknown> | null,
+    statusJson: Record<string, unknown> | null,
+    authBlocked: boolean,
+    containerName: string | null,
+    now: number,
+  ): EngineSnapshot {
+    return this.parseStrataFamily(
+      "tundra",
+      engineId,
+      nodeId,
+      port,
+      via,
+      health,
+      modelsJson,
+      prom,
+      metricsJson,
+      statusJson,
+      authBlocked,
+      containerName,
+      now,
+    );
+  }
+
   private parseStrata(
     engineId: string,
     nodeId: string,
@@ -5776,6 +6202,40 @@ export class EngineProbe {
     containerName: string | null,
     now: number,
   ): EngineSnapshot {
+    return this.parseStrataFamily(
+      "strata",
+      engineId,
+      nodeId,
+      port,
+      via,
+      health,
+      modelsJson,
+      prom,
+      metricsJson,
+      statusJson,
+      authBlocked,
+      containerName,
+      now,
+    );
+  }
+
+  private parseStrataFamily(
+    backend: "strata" | "tundra",
+    engineId: string,
+    nodeId: string,
+    port: number,
+    via: EngineVia,
+    health: Record<string, unknown> | null,
+    modelsJson: Record<string, unknown> | null,
+    prom: PromRegistry | null,
+    metricsJson: Record<string, unknown> | null,
+    statusJson: Record<string, unknown> | null,
+    authBlocked: boolean,
+    containerName: string | null,
+    now: number,
+  ): EngineSnapshot {
+    const metricPrefix = backend === "tundra" ? "tundra" : "strata";
+    const displayName = backend === "tundra" ? "Tundra" : "Strata";
     const numOrNull = (v: unknown): number | null =>
       typeof v === "number" && Number.isFinite(v) ? v : null;
     const validNonNegCount = (v: number | null): number | null =>
@@ -5814,8 +6274,14 @@ export class EngineProbe {
     const statusImageGen = isPlainObject(statusJson?.image_generation)
       ? (statusJson!.image_generation as Record<string, unknown>)
       : null;
+    const statusActivity = isPlainObject(statusJson?.activity)
+      ? (statusJson!.activity as Record<string, unknown>)
+      : null;
     const statusLastTimings = isPlainObject(statusJson?.last_timings)
       ? (statusJson!.last_timings as Record<string, unknown>)
+      : null;
+    const statusKv = isPlainObject(statusJson?.kv)
+      ? (statusJson!.kv as Record<string, unknown>)
       : null;
     const statusMachine = isPlainObject(statusJson?.machine)
       ? (statusJson!.machine as Record<string, unknown>)
@@ -5828,10 +6294,37 @@ export class EngineProbe {
     const rawModelsData = Array.isArray(modelsJson?.data)
       ? (modelsJson!.data as Record<string, unknown>[])
       : [];
-    const canonicalModels = rawModelsData
-      .filter((m) => isPlainObject(m) && !("alias_of" in m))
+    const canonicalModelEntries = rawModelsData.filter(
+      (m) => isPlainObject(m) && !("alias_of" in m),
+    );
+    const canonicalModels = canonicalModelEntries
       .map((m) => (typeof m.id === "string" ? m.id : null))
       .filter((id): id is string => id !== null);
+    const readCatalogStatus = (m: Record<string, unknown>): string | null => {
+      if (isPlainObject(m.status) && typeof m.status.value === "string") {
+        return m.status.value.trim().toLowerCase();
+      }
+      if (typeof m.status === "string") {
+        return m.status.trim().toLowerCase();
+      }
+      return null;
+    };
+    const isCatalogStatusUnloaded = (st: string | null | undefined): boolean =>
+      st === "unloaded" || st === "not_loaded";
+    const catalogStatusById = new Map<string, string>();
+    for (const m of canonicalModelEntries) {
+      if (typeof m.id !== "string") continue;
+      const st = readCatalogStatus(m);
+      if (st) catalogStatusById.set(m.id, st);
+    }
+    const catalogAllUnloaded =
+      canonicalModelEntries.length > 0 &&
+      canonicalModelEntries.every((m) =>
+        isCatalogStatusUnloaded(readCatalogStatus(m)),
+      );
+    const catalogAnyLoaded = canonicalModelEntries.some(
+      (m) => readCatalogStatus(m) === "loaded",
+    );
 
     const primaryModel =
       (typeof health?.model === "string" && health.model.trim()) ||
@@ -5849,17 +6342,93 @@ export class EngineProbe {
     );
 
     // Determine live state ("unloaded" | "idle" | "reading" | "generating")
-    let liveState: string | null =
-      typeof metricsLive?.state === "string" ? metricsLive.state : null;
-    if (!liveState && prom) {
+    // Keep Prometheus and JSON /metrics live evidence coherent: prefer Prometheus
+    // when present, allow compatible JSON fields only when Prometheus omits them
+    // and agrees on activity/phase, and NEVER revive stale JSON active state
+    // when Prometheus reports idle/0 running or a different phase (P2).
+    let promLiveState: string | null = null;
+    if (prom) {
       for (const candidate of ["generating", "reading", "idle", "unloaded"]) {
-        if (prom.getValue("strata:live_state", { state: candidate }) === 1) {
-          liveState = candidate;
+        if (prom.getValue(`${metricPrefix}:live_state`, { state: candidate }) === 1) {
+          promLiveState = candidate;
           break;
         }
       }
     }
+    const jsonLiveState: string | null =
+      typeof metricsLive?.state === "string" ? metricsLive.state : null;
+    const promRunningRaw = validNonNegCount(
+      prom?.getValue("vllm:num_requests_running", undefined, "sum") ?? null,
+    );
+    const promTokSRaw = prom?.getValue(`${metricPrefix}:live_tok_s`) ?? null;
+    const promPrefillTokSRaw =
+      prom?.getValue(`${metricPrefix}:live_prefill_tok_s_mean`) ?? null;
+    const hasPromLive = Boolean(
+      prom &&
+        (promLiveState !== null ||
+          promRunningRaw !== null ||
+          promTokSRaw !== null),
+    );
+    const hasJsonLive = Boolean(metricsLive);
+    const jsonIsActiveState =
+      jsonLiveState === "reading" || jsonLiveState === "generating";
+    const jsonRunningRaw = validNonNegCount(numOrNull(metricsLive?.running));
+    const rawJsonSlotsArr = Array.isArray(metricsLive?.slots)
+      ? (metricsLive!.slots as Record<string, unknown>[])
+      : null;
+    const rawJsonActiveSlots = rawJsonSlotsArr
+      ? rawJsonSlotsArr.filter(
+          (s) =>
+            isPlainObject(s) &&
+            (s.state === "reading" ||
+              s.state === "generating" ||
+              s.state === "decoding"),
+        ).length
+      : null;
+    const jsonInferredRunning =
+      jsonRunningRaw ??
+      (rawJsonActiveSlots !== null && rawJsonActiveSlots > 0
+        ? rawJsonActiveSlots
+        : null);
+    const promJsonRunningConflict =
+      promRunningRaw !== null &&
+      ((jsonInferredRunning !== null &&
+        jsonInferredRunning !== promRunningRaw) ||
+        (rawJsonActiveSlots !== null && rawJsonActiveSlots > promRunningRaw));
+    const jsonLiveCompatible =
+      hasJsonLive &&
+      (!hasPromLive ||
+        (!promJsonRunningConflict &&
+          promRunningRaw !== 0 &&
+          promLiveState !== "idle" &&
+          promLiveState !== "unloaded" &&
+          (promLiveState === null ||
+            jsonLiveState === null ||
+            promLiveState === jsonLiveState) &&
+          !(
+            promRunningRaw !== null &&
+            promRunningRaw > 0 &&
+            (jsonLiveState === "idle" || jsonLiveState === "unloaded")
+          )));
 
+    let liveState: string | null = hasPromLive
+      ? (promLiveState ??
+          (promRunningRaw === 0
+            ? jsonLiveState === "unloaded"
+              ? "unloaded"
+              : "idle"
+            : jsonLiveCompatible
+              ? jsonLiveState
+              : null))
+      : jsonLiveState;
+
+    const explicitBackendLoaded =
+      health?.loaded === true ||
+      health?.model_loaded === true ||
+      statusJson?.loaded === true ||
+      statusJson?.model_loaded === true ||
+      metricsEngine?.loaded === true ||
+      metricsEngine?.model_loaded === true;
     const explicitUnloaded =
       health?.loaded === false ||
       health?.model_loaded === false ||
@@ -5867,15 +6436,10 @@ export class EngineProbe {
       statusJson?.model_loaded === false ||
       metricsEngine?.loaded === false ||
       metricsEngine?.model_loaded === false ||
-      liveState === "unloaded";
+      liveState === "unloaded" ||
+      (!explicitBackendLoaded && catalogAllUnloaded);
     const explicitLoaded =
-      !explicitUnloaded &&
-      (health?.loaded === true ||
-        health?.model_loaded === true ||
-        statusJson?.loaded === true ||
-        statusJson?.model_loaded === true ||
-        metricsEngine?.loaded === true ||
-        metricsEngine?.model_loaded === true);
+      !explicitUnloaded && (explicitBackendLoaded || catalogAnyLoaded);
     const isLoaded = explicitUnloaded
       ? false
       : explicitLoaded
@@ -5901,10 +6465,21 @@ export class EngineProbe {
         metricsEngine.version.trim()) ||
       (typeof health?.version === "string" && health.version.trim()) ||
       null;
-    let version: string | null = rawEngineVersion;
-    if (rawEngineVersion) {
+    const rawProductVersion =
+      (typeof statusJson?.product_version === "string" &&
+        statusJson.product_version.trim()) ||
+      (typeof metricsJson?.product_version === "string" &&
+        metricsJson.product_version.trim()) ||
+      (typeof health?.version === "string" && health.version.trim()) ||
+      null;
+    const rawPreferredVersion =
+      backend === "tundra"
+        ? (rawProductVersion ?? rawEngineVersion)
+        : rawEngineVersion;
+    let version: string | null = rawPreferredVersion;
+    if (rawPreferredVersion) {
       const semverMatch = /(\d+\.\d+\.\d+(?:[-+][0-9a-zA-Z.]+)?)$/.exec(
-        rawEngineVersion,
+        rawPreferredVersion,
       );
       if (semverMatch) version = semverMatch[1];
     }
@@ -5913,7 +6488,7 @@ export class EngineProbe {
       numOrNull(health?.max_context) ??
       numOrNull(statusJson?.cache_max_tokens) ??
       numOrNull(statusContext?.native) ??
-      prom?.getValue("strata:engine_max_context") ??
+      prom?.getValue(`${metricPrefix}:engine_max_context`) ??
       numOrNull(metricsEngine?.max_context) ??
       oai.contextLength;
 
@@ -5967,6 +6542,7 @@ export class EngineProbe {
         undefined,
         "sum",
       ) ??
+      prom?.getValue(`${metricPrefix}:drafts_offered_total`, undefined, "sum") ??
       numOrNull(metricsTotals?.drafts_offered) ??
       null;
     const mtpAcceptedTotal =
@@ -5975,6 +6551,7 @@ export class EngineProbe {
         undefined,
         "sum",
       ) ??
+      prom?.getValue(`${metricPrefix}:drafts_accepted_total`, undefined, "sum") ??
       numOrNull(metricsTotals?.drafts_accepted) ??
       null;
 
@@ -5988,15 +6565,14 @@ export class EngineProbe {
       mtpAcceptedTotal,
     );
 
-    // Live throughput gauges (reported in real-time while streaming, before finished totals increment)
+    // Live throughput gauges (reported in real-time while streaming, before finished totals increment).
+    // Prefer Prometheus gauges when present; fall back to JSON gauges ONLY when
+    // JSON live state is compatible with the Prometheus snapshot.
     const liveDecodeRaw =
-      prom?.getValue("strata:live_tok_s") ??
-      numOrNull(metricsLive?.tok_s) ??
-      null;
+      promTokSRaw ?? (jsonLiveCompatible ? numOrNull(metricsLive?.tok_s) : null);
     const livePrefillRaw =
-      prom?.getValue("strata:live_prefill_tok_s_mean") ??
-      numOrNull(metricsLive?.prefill_tok_s_mean) ??
-      null;
+      promPrefillTokSRaw ??
+      (jsonLiveCompatible ? numOrNull(metricsLive?.prefill_tok_s_mean) : null);
     const liveDecode =
       liveDecodeRaw !== null && liveDecodeRaw <= MAX_PLAUSIBLE_DECODE_TPS
         ? round1(Math.max(0, liveDecodeRaw))
@@ -6023,19 +6599,23 @@ export class EngineProbe {
     let cachedPrefillTps = rates.cachedPrefillDeltaTps;
 
     // Batch slots & request queue
-    const hasTelemetry = Boolean(prom || metricsJson || statusJson);
-    const liveSlotsArr = Array.isArray(metricsLive?.slots)
-      ? (metricsLive!.slots as Record<string, unknown>[])
-      : null;
+    const statusInFlight = validNonNegCount(numOrNull(statusActivity?.in_flight));
+    const hasLiveMetrics = hasPromLive || hasJsonLive;
+    const hasActivityEvidence = hasLiveMetrics || statusInFlight !== null;
+    const liveSlotsArr =
+      jsonLiveCompatible && Array.isArray(metricsLive?.slots)
+        ? (metricsLive!.slots as Record<string, unknown>[])
+        : null;
 
     const promSlotIdle = validNonNegCount(
-      prom?.getValue("strata:live_slots", { state: "idle" }) ?? null,
+      prom?.getValue(`${metricPrefix}:live_slots`, { state: "idle" }) ?? null,
     );
     const promSlotReading = validNonNegCount(
-      prom?.getValue("strata:live_slots", { state: "reading" }) ?? null,
+      prom?.getValue(`${metricPrefix}:live_slots`, { state: "reading" }) ?? null,
     );
     const promSlotGenerating = validNonNegCount(
-      prom?.getValue("strata:live_slots", { state: "generating" }) ?? null,
+      prom?.getValue(`${metricPrefix}:live_slots`, { state: "generating" }) ??
+        null,
     );
     const promSlotsTotal =
       promSlotIdle !== null ||
@@ -6067,29 +6647,72 @@ export class EngineProbe {
       validNonNegCount(numOrNull(metricsLive?.parallel)) ??
       (liveSlotsArr && liveSlotsArr.length > 0 ? liveSlotsArr.length : null) ??
       (promSlotsTotal !== null && promSlotsTotal > 0 ? promSlotsTotal : null) ??
-      (hasTelemetry ? 1 : null);
+      (hasLiveMetrics ? 1 : null);
 
-    let prefilling =
-      promSlotReading ??
-      jsonSlotsReading ??
-      (liveState === "reading" ? 1 : hasTelemetry ? 0 : null);
-    let decoding =
-      promSlotGenerating ??
-      jsonSlotsGenerating ??
-      (liveState === "generating" ? 1 : hasTelemetry ? 0 : null);
+    let prefilling: number | null;
+    let decoding: number | null;
+    let running: number | null;
+    let waiting: number | null;
 
-    let running =
-      validNonNegCount(
-        prom?.getValue("vllm:num_requests_running", undefined, "sum") ?? null,
-      ) ??
-      validNonNegCount(numOrNull(metricsLive?.running)) ??
-      (liveState === "reading" || liveState === "generating"
-        ? 1
-        : hasTelemetry
-          ? 0
+    if (hasPromLive) {
+      prefilling =
+        promSlotReading ??
+        jsonSlotsReading ??
+        (liveState === "reading" ? 1 : liveState !== null ? 0 : null);
+      decoding =
+        promSlotGenerating ??
+        jsonSlotsGenerating ??
+        (liveState === "generating" ? 1 : liveState !== null ? 0 : null);
+      running =
+        promRunningRaw ??
+        (liveState === "reading" || liveState === "generating" ? 1 : 0);
+      const promWaiting = validNonNegCount(
+        prom?.getValue("vllm:num_requests_waiting", undefined, "sum") ?? null,
+      );
+      const jsonQueued = jsonLiveCompatible ? numOrNull(metricsLive?.queued) : null;
+      const jsonWaiting = jsonLiveCompatible ? numOrNull(metricsLive?.waiting) : null;
+      waiting =
+        promWaiting ??
+        (jsonQueued !== null || jsonWaiting !== null
+          ? Math.max(0, Math.floor((jsonQueued ?? 0) + (jsonWaiting ?? 0)))
           : null);
+    } else if (hasJsonLive) {
+      prefilling =
+        jsonSlotsReading ?? (liveState === "reading" ? 1 : 0);
+      decoding =
+        jsonSlotsGenerating ?? (liveState === "generating" ? 1 : 0);
+      running =
+        validNonNegCount(numOrNull(metricsLive?.running)) ??
+        (liveState === "reading" || liveState === "generating" ? 1 : 0);
+      const jsonQueued = numOrNull(metricsLive?.queued);
+      const jsonWaiting = numOrNull(metricsLive?.waiting);
+      waiting =
+        jsonQueued !== null || jsonWaiting !== null
+          ? Math.max(0, Math.floor((jsonQueued ?? 0) + (jsonWaiting ?? 0)))
+          : null;
+    } else if (statusInFlight !== null) {
+      // /v1/status reports in_flight without phase breakdown or live TPS:
+      // keep running/waiting/idle coherent and phase/TPS honestly null when active.
+      running =
+        parallelSlots !== null
+          ? Math.min(statusInFlight, parallelSlots)
+          : statusInFlight;
+      waiting =
+        parallelSlots !== null
+          ? Math.max(0, statusInFlight - parallelSlots)
+          : statusInFlight === 0
+            ? 0
+            : null;
+      prefilling = statusInFlight === 0 ? 0 : null;
+      decoding = statusInFlight === 0 ? 0 : null;
+    } else {
+      running = null;
+      waiting = null;
+      prefilling = null;
+      decoding = null;
+    }
 
-    // Strata's solo path runs outside batch slots (live_slots stays idle=1 while running=1 & live_state=generating/reading)
+    // Strata/Tundra's solo path runs outside batch slots (live_slots stays idle=1 while running=1 & live_state=generating/reading)
     if (running !== null && running > 0) {
       const slotActive = (prefilling ?? 0) + (decoding ?? 0);
       if (slotActive < running) {
@@ -6099,21 +6722,23 @@ export class EngineProbe {
         } else if (liveState === "generating") {
           decoding = (decoding ?? 0) + soloActive;
         }
+      } else if (slotActive > running) {
+        // Hard coherence guard: active phase slot counts must never exceed running
+        if (liveState === "reading") {
+          prefilling = running;
+          decoding = 0;
+        } else if (liveState === "generating") {
+          decoding = running;
+          prefilling = 0;
+        } else {
+          prefilling = null;
+          decoding = null;
+        }
       }
     }
 
-    const jsonQueued = numOrNull(metricsLive?.queued);
-    const jsonWaiting = numOrNull(metricsLive?.waiting);
-    const waiting =
-      validNonNegCount(
-        prom?.getValue("vllm:num_requests_waiting", undefined, "sum") ?? null,
-      ) ??
-      (jsonQueued !== null || jsonWaiting !== null
-        ? Math.max(0, Math.floor((jsonQueued ?? 0) + (jsonWaiting ?? 0)))
-        : null);
-
     // Prioritize explicit unloaded (`loaded === false` / `model_loaded === false`) and
-    // idle (`activeRequests === 0` with no reading/generating slots) over lingering gauges
+    // observed idle (`running === 0` with no waiting/active slots) over lingering gauges
     // or trailing counter-delta rates (P2).
     const explicitlyIdle =
       !isLoaded ||
@@ -6126,18 +6751,23 @@ export class EngineProbe {
             (decoding ?? 0) === 0)));
 
     if (!isLoaded) {
-      running = hasTelemetry ? 0 : null;
-      prefilling = hasTelemetry ? 0 : null;
-      decoding = hasTelemetry ? 0 : null;
-      decodeTps = hasTelemetry ? 0 : null;
-      prefillTps = hasTelemetry ? 0 : null;
+      running = hasActivityEvidence ? 0 : null;
+      waiting = hasActivityEvidence ? 0 : null;
+      prefilling = hasActivityEvidence ? 0 : null;
+      decoding = hasActivityEvidence ? 0 : null;
+      decodeTps = hasLiveMetrics ? 0 : null;
+      prefillTps = hasLiveMetrics ? 0 : null;
       cachedPrefillTps = null;
     } else if (explicitlyIdle) {
-      prefilling = hasTelemetry ? 0 : null;
-      decoding = hasTelemetry ? 0 : null;
-      decodeTps = hasTelemetry ? 0 : null;
-      prefillTps = hasTelemetry ? 0 : null;
+      prefilling = hasActivityEvidence ? 0 : null;
+      decoding = hasActivityEvidence ? 0 : null;
+      decodeTps = hasActivityEvidence ? 0 : null;
+      prefillTps = hasActivityEvidence ? 0 : null;
       cachedPrefillTps = null;
+    } else if (running === 0) {
+      // Never report positive decoding/prefilling when observed running === 0
+      prefilling = hasActivityEvidence ? 0 : null;
+      decoding = hasActivityEvidence ? 0 : null;
     }
 
     const idle =
@@ -6145,19 +6775,22 @@ export class EngineProbe {
         ? Math.max(0, parallelSlots - running)
         : (promSlotIdle ?? jsonSlotsIdle ?? null);
 
-    // KV cache usage % (vllm:kv_cache_usage_perc is emitted in 0..1 fraction by Strata)
+    // KV cache usage % (vllm:kv_cache_usage_perc is emitted in 0..1 fraction by Strata/Tundra).
+    // Only reuse JSON live prompt/generated counts when JSON live state is compatible
+    // with Prometheus (same active phase — never mix JSON generating counts into a
+    // newer Prometheus reading request).
     let kvCachePct: number | null = null;
     const kvRaw = prom?.getValue("vllm:kv_cache_usage_perc") ?? null;
+    const jsonContextCoherent =
+      jsonLiveCompatible &&
+      jsonIsActiveState &&
+      (promLiveState === null || promLiveState === jsonLiveState);
     const strataLivePromptTok =
-      !explicitlyIdle &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      !explicitlyIdle && jsonContextCoherent && metricsLive
         ? numOrNull(metricsLive.prompt_tokens)
         : null;
     const strataLiveGenTok =
-      !explicitlyIdle &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      !explicitlyIdle && jsonContextCoherent && metricsLive
         ? numOrNull(metricsLive.generated)
         : null;
     // Require explicit observed prompt_tokens > 0 (never turn missing prompt_tokens into 0!)
@@ -6174,14 +6807,14 @@ export class EngineProbe {
     } else if (
       contextLength !== null &&
       contextLength > 0 &&
-      metricsLive &&
-      (liveState === "reading" || liveState === "generating")
+      jsonContextCoherent &&
+      metricsLive
     ) {
       const usedTok =
         (numOrNull(metricsLive.prompt_tokens) ?? 0) +
         (numOrNull(metricsLive.generated) ?? 0);
       kvCachePct = round1(Math.min(100, Math.max(0, (usedTok / contextLength) * 100)));
-    } else if (hasTelemetry && liveState === "idle") {
+    } else if (hasLiveMetrics && liveState === "idle") {
       kvCachePct = 0;
     }
 
@@ -6217,14 +6850,18 @@ export class EngineProbe {
         : "";
     const draftingDisabled =
       draftingRaw === "off" || draftingRaw === "none" || draftingRaw === "false";
+    const statusLastDraftN = numOrNull(statusLastTimings?.draft_n);
     const draftingEnabled =
       (mtpDraftedTotal !== null && mtpDraftedTotal > 0) ||
+      (statusLastDraftN !== null && statusLastDraftN > 0) ||
       (draftingRaw !== "" && !draftingDisabled);
     const drafter = draftingEnabled
       ? true
       : draftingDisabled
         ? false
         : null;
+    const speculativeMode =
+      draftingRaw !== "" && !draftingDisabled ? draftingRaw : null;
 
     // Latency histograms from Prometheus
     const ttftMedianSec =
@@ -6239,7 +6876,8 @@ export class EngineProbe {
 
     // Device memory footprint
     const promGpuMemUsed =
-      prom?.getValue("strata:gpu_mem_used_bytes", undefined, "sum") ?? null;
+      prom?.getValue(`${metricPrefix}:gpu_mem_used_bytes`, undefined, "sum") ??
+      null;
     const statusGpuMemMiB = numOrNull(statusMachineGpu?.used_mib);
     const deviceMemBytes =
       promGpuMemUsed !== null && promGpuMemUsed > 0
@@ -6253,7 +6891,7 @@ export class EngineProbe {
 
     // Last-turn speed & expert cache telemetry (shown by EngineDetailCard when idle)
     const lastDecodeTpsRaw =
-      prom?.getValue("strata:last_decode_tok_s") ??
+      prom?.getValue(`${metricPrefix}:last_decode_tok_s`) ??
       numOrNull(lastReq?.decode_tok_s) ??
       numOrNull(statusLastTimings?.predicted_per_second) ??
       null;
@@ -6262,9 +6900,38 @@ export class EngineProbe {
       numOrNull(lastReq?.prefill_tok_s) ??
       null;
     const lastExpertHitRate =
-      prom?.getValue("strata:last_hit_rate") ??
+      prom?.getValue(`${metricPrefix}:last_hit_rate`) ??
       numOrNull(lastReq?.hit_rate) ??
       null;
+
+    // Resolve KV cache dtype from /metrics JSON (`kv_dtype` / `kv`) or /v1/status (`kv.engine` / `kv.effective`)
+    let rawKvDtype: string | null =
+      typeof metricsEngine?.kv_dtype === "string" &&
+      metricsEngine.kv_dtype.trim()
+        ? metricsEngine.kv_dtype.trim()
+        : typeof metricsEngine?.kv === "string" && metricsEngine.kv.trim()
+          ? metricsEngine.kv.trim()
+          : null;
+    if (!rawKvDtype && statusKv) {
+      if (Array.isArray(statusKv.engine)) {
+        const kvFlagIdx = statusKv.engine.findIndex(
+          (item) => typeof item === "string" && item.trim() === "--kv",
+        );
+        const kvFlagVal =
+          kvFlagIdx >= 0 ? statusKv.engine[kvFlagIdx + 1] : null;
+        if (typeof kvFlagVal === "string" && kvFlagVal.trim()) {
+          rawKvDtype = kvFlagVal.trim();
+        }
+      }
+      if (
+        !rawKvDtype &&
+        typeof statusKv.effective === "string" &&
+        statusKv.effective.trim()
+      ) {
+        rawKvDtype = statusKv.effective.trim();
+      }
+    }
+    const kvCacheDtype = rawKvDtype;
 
     const isActiveNow =
       !explicitlyIdle &&
@@ -6276,7 +6943,23 @@ export class EngineProbe {
         (decodeTps ?? 0) > 0.1 ||
         (prefillTps ?? 0) > 1);
     const activeModels = isActiveNow && primaryModel ? [primaryModel] : [];
-    const residentModels = isLoaded ? models : [];
+    const residentModels = models.filter((id) => {
+      const st = catalogStatusById.get(id);
+      if (st === "loaded") {
+        // Preserve independently loaded secondary models (e.g. Tundra image
+        // generation service) even while the primary chat LLM is unloaded.
+        if (!isLoaded && id === primaryModel) return false;
+        return true;
+      }
+      if (!isLoaded) return false;
+      if (
+        isCatalogStatusUnloaded(st) &&
+        !(explicitBackendLoaded && id === primaryModel)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     const family =
       typeof health?.family === "string" && health.family.trim()
@@ -6290,7 +6973,7 @@ export class EngineProbe {
       nodeId,
       port,
       via,
-      backend: "strata",
+      backend,
       version,
       role: "standalone",
       peerNodeId: null,
@@ -6344,15 +7027,13 @@ export class EngineProbe {
       extra: {
         family,
         engineBinary: rawEngineVersion,
+        ...(rawProductVersion ? { productVersion: rawProductVersion } : {}),
         liveState,
         loaded: isLoaded,
         authRequired,
-        kvCacheDtype:
-          typeof metricsEngine?.kv_dtype === "string" &&
-          metricsEngine.kv_dtype.trim()
-            ? metricsEngine.kv_dtype.trim()
-            : null,
-        backendSummary: family ? `Strata · ${family}` : "Strata",
+        kvCacheDtype,
+        ...(speculativeMode ? { speculativeMode } : {}),
+        backendSummary: family ? `${displayName} · ${family}` : displayName,
         lastDecodeTps:
           lastDecodeTpsRaw !== null ? round1(lastDecodeTpsRaw) : null,
         lastPrefillTps:
@@ -6361,6 +7042,7 @@ export class EngineProbe {
           lastExpertHitRate !== null ? round1(lastExpertHitRate) : null,
         requestsTotal:
           prom?.getValue("vllm:request_success_total", undefined, "sum") ??
+          prom?.getValue(`${metricPrefix}:requests_total`, undefined, "sum") ??
           numOrNull(metricsTotals?.requests) ??
           null,
       },
@@ -10744,6 +11426,8 @@ export class EngineProbe {
       backend = "mtplx";
     } else if (isSplashProcess(proc)) {
       backend = "splash";
+    } else if (isTundraProcess(proc)) {
+      backend = "tundra";
     } else if (proc === "strata" || proc.startsWith("strata-") || proc.endsWith("/strata")) {
       backend = "strata";
     } else if (isKaiLlmProcess(proc)) {

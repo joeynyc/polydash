@@ -25,6 +25,7 @@ import type {
 import type { NodeCollector } from "./collectorInterface.ts";
 import {
   applyKaiLlmGgufModelName,
+  applyTundraGgufModelName,
   containerOwnsPort,
   EngineProbe,
   isKaiLlmProcess,
@@ -420,6 +421,65 @@ export function parseListeningPorts(text: string): ListeningPort[] {
     listeningPorts.push({ port, bind, process: processName, pid });
   }
   return listeningPorts;
+}
+
+/**
+ * Identify Tundra HTTP server command lines (native `tundra` / `tundra-server`
+ * binaries or the Python `tundra/terminal/strata.py serve` / `-m serve.server --engine tundra`
+ * launcher) without matching vision sidecars (`tundra-vision`), probes, incidental
+ * `/tundra/` config/model paths, or shell wrappers.
+ */
+export function isTundraServerCmdline(cmdline: string): boolean {
+  const trimmed = cmdline.trim();
+  if (!trimmed) return false;
+  const argv0 = trimmed.split(/\s+/, 1)[0] ?? "";
+  if (/(?:^|\/)?(?:awk|sh|zsh|bash)$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-vision$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-[a-z0-9._-]*tp-probe$/.test(argv0)) return false;
+  if (/(?:^|\/)tundra-server$/.test(argv0)) return true;
+  if (/(?:^|\/)tundra$/.test(argv0)) {
+    return /(?:^|\s)(?:--serve|serve)(?:\s|$)/.test(trimmed);
+  }
+  if (!/(?:^|\/)[Pp]ython[0-9.]*$/.test(argv0)) return false;
+  if (/--engine(?:\s+|=)strata(?:\s|$)/.test(trimmed)) return false;
+  if (
+    /(?:^|\s)\S*\/tundra\/terminal\/(?:strata|tundra)\.py(?:\s|$)/.test(
+      trimmed,
+    ) &&
+    /(?:^|\s)serve(?:\s|$)/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (!/(?:^|\s)serve\.server(?:\s|$)/.test(trimmed)) return false;
+  return (
+    argv0.includes("/tundra/") ||
+    /--engine(?:\s+|=)tundra(?:\s|$)/.test(trimmed)
+  );
+}
+
+function isTundraGpuProcess(procName: string, cmdline: string): boolean {
+  const trimmedName = procName.trim().toLowerCase();
+  const trimmedCmd = cmdline.trim();
+  const argv0 = trimmedCmd.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+  if (
+    /(?:^|\/)tundra-vision$/.test(trimmedName) ||
+    /(?:^|\/)tundra-vision$/.test(argv0) ||
+    /(?:^|\/)tundra-[a-z0-9._-]*tp-probe$/.test(trimmedName) ||
+    /(?:^|\/)tundra-[a-z0-9._-]*tp-probe$/.test(argv0)
+  ) {
+    return false;
+  }
+  if (isTundraServerCmdline(trimmedCmd)) return true;
+  const isTundraBin = (s: string): boolean =>
+    /(?:^|\/)tundra(?:-server|-(?!vision\b)[a-z0-9._-]+)?$/.test(s);
+  return isTundraBin(trimmedName) || isTundraBin(argv0);
+}
+
+function extractExplicitProcessPort(cmdline: string): number | null {
+  const m = /(?:^|\s)--port[=\s]+(\d+)(?:\s|$)/.exec(cmdline);
+  if (!m) return null;
+  const p = Number(m[1]);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
 }
 
 /**
@@ -1544,7 +1604,9 @@ export class DgxCollector implements NodeCollector {
     for (const lp of listeningPorts) {
       if (lp.pid !== null) {
         const cmdline = portCmdlineByPid.get(lp.pid);
-        if (cmdline && isStrataServerCmdline(cmdline)) {
+        if (cmdline && isTundraServerCmdline(cmdline)) {
+          lp.process = "tundra";
+        } else if (cmdline && isStrataServerCmdline(cmdline)) {
           lp.process = "strata";
         }
       }
@@ -2523,6 +2585,8 @@ export class DgxCollector implements NodeCollector {
         return isKaiLlmProcess(procName) || isKaiLlmProcess(cmdline);
       case "strata":
         return /strata/.test(haystack);
+      case "tundra":
+        return isTundraGpuProcess(procName, cmdline);
       case "nemochonk":
         return /nemochonk/.test(haystack);
       case "lucebox":
@@ -2566,19 +2630,48 @@ export class DgxCollector implements NodeCollector {
     const totalGpuBytes =
       gpuProcesses.reduce((s, p) => s + (p.gpuMemMiB ?? 0), 0) * 1024 * 1024;
     const representedPids = new Set<number>();
+    const assignedUnboundContainerIds = new Set<string>();
+    const tundraEngineCount = engines.filter(
+      (e) => e.backend === "tundra",
+    ).length;
+    const tundraGpuProcs = gpuProcesses.filter((p) =>
+      isTundraGpuProcess(p.name, procMetaByPid.get(p.pid)?.cmdline ?? ""),
+    );
 
     // 1. Check if any HTTP engine belongs to a TP head container OR native host GPU process
     for (const eng of engines) {
       // Require BOTH unique container port ownership AND backend compatibility
       // before attributing container TP head / slot metadata to `eng` (P1-10, P2-1).
-      const matched = resolveUniquePortContainer(
+      // Limit reuse blocking to unbound fallback matches so a single container
+      // explicitly publishing multiple host ports (e.g. 8080 & 9080 -> 8080)
+      // enriches every explicitly owned endpoint deterministically.
+      const resolvedContainer = resolveUniquePortContainer(
         runningContainers,
         eng.port,
         eng.backend,
       );
+      const containerHasExplicitPort =
+        resolvedContainer !== null &&
+        eng.port !== null &&
+        containerOwnsPort(resolvedContainer, eng.port);
+      const sameBackendEngineCount = engines.filter(
+        (e) => e.backend === eng.backend,
+      ).length;
+      const matched =
+        resolvedContainer !== null &&
+        (containerHasExplicitPort ||
+          (sameBackendEngineCount === 1 &&
+            !assignedUnboundContainerIds.has(resolvedContainer.id)))
+          ? resolvedContainer
+          : null;
       if (matched) {
+        if (!containerHasExplicitPort) {
+          assignedUnboundContainerIds.add(matched.id);
+        }
         if (eng.backend === "kaillm") {
           applyKaiLlmGgufModelName(eng, matched.command);
+        } else if (eng.backend === "tundra") {
+          applyTundraGgufModelName(eng, matched.command);
         }
         const containerTp = this.parseHostProcessTpArgs(matched.command);
         if (eng.backend === "kaillm" && containerTp.maxSlots !== null) {
@@ -2670,6 +2763,34 @@ export class DgxCollector implements NodeCollector {
               );
             })
           : [];
+      const tundraPortProcs =
+        eng.backend === "tundra" &&
+        !matchedByListenPid &&
+        !hasAmbiguousPortContainers &&
+        eng.port !== null
+          ? tundraGpuProcs.filter((p) => {
+              if (representedPids.has(p.pid)) return false;
+              const cmd = procMetaByPid.get(p.pid)?.cmdline ?? "";
+              return extractExplicitProcessPort(cmd) === eng.port;
+            })
+          : [];
+      const uniqueTundraFallbackProc =
+        eng.backend === "tundra" &&
+        !matchedByListenPid &&
+        !hasAmbiguousPortContainers &&
+        tundraPortProcs.length === 0 &&
+        tundraEngineCount === 1 &&
+        tundraGpuProcs.length === 1 &&
+        !representedPids.has(tundraGpuProcs[0].pid)
+          ? (() => {
+              const p = tundraGpuProcs[0];
+              const cmd = procMetaByPid.get(p.pid)?.cmdline ?? "";
+              const explicitPort = extractExplicitProcessPort(cmd);
+              return explicitPort === null || explicitPort === eng.port
+                ? p
+                : undefined;
+            })()
+          : undefined;
       const matchedProc =
         matchedByListenPid ??
         (kaiProcesses.length === 1 ? kaiProcesses[0] : undefined) ??
@@ -2697,6 +2818,10 @@ export class DgxCollector implements NodeCollector {
                     !representedPids.has(p.pid) &&
                     p.name.toLowerCase().includes("strata"),
                 )
+              : eng.backend === "tundra"
+                ? (tundraPortProcs.length === 1
+                    ? tundraPortProcs[0]
+                    : uniqueTundraFallbackProc)
               : eng.backend === "nemochonk"
                 ? gpuProcesses.find((p) => {
                     if (representedPids.has(p.pid)) return false;
@@ -2715,72 +2840,77 @@ export class DgxCollector implements NodeCollector {
                 : undefined);
 
       if (matchedProc) {
-        representedPids.add(matchedProc.pid);
         const procMeta = procMetaByPid.get(matchedProc.pid);
         const cmdline = procMeta?.cmdline || "";
-
-        if (eng.deviceMemBytes === null && matchedProc.gpuMemMiB !== null) {
-          eng.deviceMemBytes = Math.round(matchedProc.gpuMemMiB * 1024 * 1024);
-        }
-        if (eng.uptimeSec === null && procMeta?.etimesSec != null) {
-          eng.uptimeSec = procMeta.etimesSec;
-        }
-
-        const tpInfo = this.parseHostProcessTpArgs(cmdline);
-        if (tpInfo.hasVision) {
-          eng.vision = true;
-          if (!eng.modalities.includes("vision")) {
-            eng.modalities = [...eng.modalities, "vision"];
-          }
-        }
-        if (eng.parallelSlots === null && tpInfo.maxSlots !== null) {
-          eng.parallelSlots = tpInfo.maxSlots;
-          if (eng.slots.total === null) eng.slots.total = tpInfo.maxSlots;
-        }
-
         const verifiedProcOwnership =
           Boolean(matchedByListenPid) ||
           this.processMatchesBackend(matchedProc.name, cmdline, eng.backend);
 
-        const effectiveWorldSize =
-          tpInfo.worldSize ??
-          (tpInfo.peers.length > 1 ? tpInfo.peers.length : null);
+        if (verifiedProcOwnership) {
+          representedPids.add(matchedProc.pid);
 
-        if (
-          verifiedProcOwnership &&
-          effectiveWorldSize !== null &&
-          effectiveWorldSize > 1 &&
-          !tpInfo.isWorker
-        ) {
-          const baseGroup = tpInfo.packDir
-            ? `${eng.backend}:${tpInfo.packDir}`
-            : `${eng.backend}:tp${effectiveWorldSize}`;
-          const groupName = tpInfo.peerScopeKey
-            ? `${baseGroup}@${tpInfo.peerScopeKey}`
-            : baseGroup;
-          eng.role = "head";
-          eng.clusterGroup = groupName;
-          eng.tpSize = effectiveWorldSize;
-          role = "head";
-          clusterGroup = groupName;
-          tpSize = effectiveWorldSize;
-        }
+          if (eng.backend === "tundra" && !matched && !hasAmbiguousPortContainers) {
+            applyTundraGgufModelName(eng, cmdline);
+          }
 
-        if (
-          eng.backend === "ds41-fast" ||
-          effectiveWorldSize !== null ||
-          tpInfo.masterAddr !== null
-        ) {
-          eng.extra = {
-            ...(eng.extra ?? {}),
-            binary: matchedProc.name,
-            pid: matchedProc.pid,
-            rank: tpInfo.rank ?? 0,
-            worldSize: effectiveWorldSize,
-            masterAddr: tpInfo.masterAddr ?? undefined,
-            peers: tpInfo.peers.length > 0 ? tpInfo.peers : undefined,
-            verbs: tpInfo.verbs,
-          };
+          if (eng.deviceMemBytes === null && matchedProc.gpuMemMiB !== null) {
+            eng.deviceMemBytes = Math.round(matchedProc.gpuMemMiB * 1024 * 1024);
+          }
+          if (eng.uptimeSec === null && procMeta?.etimesSec != null) {
+            eng.uptimeSec = procMeta.etimesSec;
+          }
+
+          const tpInfo = this.parseHostProcessTpArgs(cmdline);
+          if (tpInfo.hasVision) {
+            eng.vision = true;
+            if (!eng.modalities.includes("vision")) {
+              eng.modalities = [...eng.modalities, "vision"];
+            }
+          }
+          if (eng.parallelSlots === null && tpInfo.maxSlots !== null) {
+            eng.parallelSlots = tpInfo.maxSlots;
+            if (eng.slots.total === null) eng.slots.total = tpInfo.maxSlots;
+          }
+
+          const effectiveWorldSize =
+            tpInfo.worldSize ??
+            (tpInfo.peers.length > 1 ? tpInfo.peers.length : null);
+
+          if (
+            effectiveWorldSize !== null &&
+            effectiveWorldSize > 1 &&
+            !tpInfo.isWorker
+          ) {
+            const baseGroup = tpInfo.packDir
+              ? `${eng.backend}:${tpInfo.packDir}`
+              : `${eng.backend}:tp${effectiveWorldSize}`;
+            const groupName = tpInfo.peerScopeKey
+              ? `${baseGroup}@${tpInfo.peerScopeKey}`
+              : baseGroup;
+            eng.role = "head";
+            eng.clusterGroup = groupName;
+            eng.tpSize = effectiveWorldSize;
+            role = "head";
+            clusterGroup = groupName;
+            tpSize = effectiveWorldSize;
+          }
+
+          if (
+            eng.backend === "ds41-fast" ||
+            effectiveWorldSize !== null ||
+            tpInfo.masterAddr !== null
+          ) {
+            eng.extra = {
+              ...(eng.extra ?? {}),
+              binary: matchedProc.name,
+              pid: matchedProc.pid,
+              rank: tpInfo.rank ?? 0,
+              worldSize: effectiveWorldSize,
+              masterAddr: tpInfo.masterAddr ?? undefined,
+              peers: tpInfo.peers.length > 0 ? tpInfo.peers : undefined,
+              verbs: tpInfo.verbs,
+            };
+          }
         }
       }
     }
