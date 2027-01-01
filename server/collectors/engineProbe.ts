@@ -159,8 +159,13 @@ interface ModelActivityRecord {
 const RECENT_ACTIVE_WINDOW_MS = 20_000;
 const MAX_CANDIDATE_PORTS = 12; // Cap probed ports per node (H8)
 const MAX_CONCURRENT_PER_HOST = 3; // Per-host probe concurrency cap (H8)
-const MAX_CONCURRENT_GLOBAL = 8; // Global probe concurrency cap (H8)
-const NODE_DISCOVERY_DEADLINE_MS = 6_000; // Per-node overall discovery deadline (H8)
+// Global probe concurrency caps (H8). Ports that failed their last probe only use
+// the retry slots, so hung engines can never hold the slots working ones need.
+const MAX_CONCURRENT_GLOBAL = 64;
+const MAX_CONCURRENT_RETRIES = 16;
+// One port's probe, and one node's poll budget for ports not known to work (H8)
+const PROBE_DEADLINE_MS = 6_000;
+const MAX_REQUEST_TIMEOUT_MS = 1_800;
 const DIRECT_BREAKER_THRESHOLD = 3;
 const DIRECT_BREAKER_COOLDOWN_MS = 60_000; // Half-open retry after 60s (M6)
 const PROBE_STATE_TTL_MS = 30 * 60 * 1000; // 30m TTL eviction (M11)
@@ -187,25 +192,57 @@ class AsyncSemaphore {
     this.limit = Math.max(1, limit);
   }
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => {
-        this.queue.push(resolve);
-      });
-    }
-    this.active += 1;
+  /** Calls `fn(false)` without a slot when none frees up within `maxWaitMs`. */
+  async run<T>(
+    fn: (granted: boolean) => Promise<T>,
+    maxWaitMs = Infinity,
+  ): Promise<T> {
+    const granted = await this.acquire(maxWaitMs);
     try {
-      return await fn();
+      return await fn(granted);
     } finally {
-      this.active -= 1;
-      const next = this.queue.shift();
-      if (next) next();
+      if (granted) {
+        // Hand the slot straight to the next waiter so `active` never exceeds `limit`
+        const next = this.queue.shift();
+        if (next) next();
+        else this.active -= 1;
+      }
     }
+  }
+
+  private async acquire(maxWaitMs: number): Promise<boolean> {
+    if (maxWaitMs <= 0) return false;
+    if (this.active < this.limit) {
+      this.active += 1;
+      return true;
+    }
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const grant = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      this.queue.push(grant);
+      if (maxWaitMs !== Infinity) {
+        timer = setTimeout(() => {
+          this.queue.splice(this.queue.indexOf(grant), 1);
+          resolve(false);
+        }, maxWaitMs);
+      }
+    });
   }
 
   isIdle(): boolean {
     return this.active === 0 && this.queue.length === 0;
   }
+}
+
+interface HostProbeState {
+  slots: AsyncSemaphore;
+  /** Port -> when its last probe failed, or 0 if the engine answered. */
+  failedAt: Map<number, number>;
+  /** Bumped by removeNode() so probes still queued for the old target are dropped. */
+  generation: number;
 }
 
 interface ProbeTarget {
@@ -2152,16 +2189,21 @@ export class EngineProbe {
   private modelActivity = new Map<string, Map<string, ModelActivityRecord>>();
   private directBreaker = new Map<string, DirectBreakerState>();
   private globalSemaphore = new AsyncSemaphore(MAX_CONCURRENT_GLOBAL);
-  private hostSemaphores = new Map<string, AsyncSemaphore>();
+  private retrySemaphore = new AsyncSemaphore(MAX_CONCURRENT_RETRIES);
+  private hosts = new Map<string, HostProbeState>();
   private lastPruneTs = 0;
 
-  private getHostSemaphore(nodeId: string): AsyncSemaphore {
-    let sem = this.hostSemaphores.get(nodeId);
-    if (!sem) {
-      sem = new AsyncSemaphore(MAX_CONCURRENT_PER_HOST);
-      this.hostSemaphores.set(nodeId, sem);
+  private getHost(nodeId: string): HostProbeState {
+    let host = this.hosts.get(nodeId);
+    if (!host) {
+      host = {
+        slots: new AsyncSemaphore(MAX_CONCURRENT_PER_HOST),
+        failedAt: new Map(),
+        generation: 0,
+      };
+      this.hosts.set(nodeId, host);
     }
-    return sem;
+    return host;
   }
 
   resetLlamaSlotState(key?: string): void {
@@ -2198,9 +2240,12 @@ export class EngineProbe {
     for (const k of Array.from(this.directBreaker.keys())) {
       if (k.startsWith(prefix)) this.directBreaker.delete(k);
     }
-    const sem = this.hostSemaphores.get(nodeId);
-    if (sem && sem.isIdle()) {
-      this.hostSemaphores.delete(nodeId);
+    const host = this.hosts.get(nodeId);
+    if (host?.slots.isIdle()) {
+      this.hosts.delete(nodeId);
+    } else if (host) {
+      host.generation += 1;
+      host.failedAt.clear();
     }
   }
 
@@ -2309,11 +2354,11 @@ export class EngineProbe {
       return newest;
     });
 
-    // 4. Prune idle host semaphores if map grows large
-    if (this.hostSemaphores.size > 64) {
-      for (const [nodeId, sem] of this.hostSemaphores.entries()) {
-        if (sem.isIdle()) {
-          this.hostSemaphores.delete(nodeId);
+    // 4. Prune hosts that were removed mid-probe if map grows large
+    if (this.hosts.size > 64) {
+      for (const [nodeId, host] of this.hosts.entries()) {
+        if (host.slots.isIdle() && host.failedAt.size === 0) {
+          this.hosts.delete(nodeId);
         }
       }
     }
@@ -2630,22 +2675,42 @@ export class EngineProbe {
         ? validEndpointHost
         : validDirectHost;
 
-    const deadlineMs = now + NODE_DISCOVERY_DEADLINE_MS;
-    const hostSem = this.getHostSemaphore(node.id);
+    const host = this.getHost(node.id);
+    const { failedAt, generation } = host;
+    for (const port of failedAt.keys()) {
+      if (!targets.some((t) => t.port === port)) failedAt.delete(port);
+    }
+    const budgetEndMs = now + PROBE_DEADLINE_MS;
+    // Ports that answered last time go first, then new ports, then the oldest failures
+    const probeOrder = targets.toSorted(
+      (a, b) => (failedAt.get(a.port) ?? 1) - (failedAt.get(b.port) ?? 1),
+    );
 
-    const settled = await Promise.allSettled(
-      targets.map(async (target) => {
-        if (Date.now() >= deadlineMs) return null;
-        return hostSem.run(() =>
-          this.globalSemaphore.run(async () => {
-            if (Date.now() >= deadlineMs) return null;
+    const probes = new Map(
+      probeOrder.map((target) => [
+        target.port,
+        host.slots.run(() => {
+          const lastFailure = failedAt.get(target.port);
+          const isRetry = Boolean(lastFailure);
+          const maxWaitMs =
+            lastFailure === 0 ? Infinity : budgetEndMs - MAX_REQUEST_TIMEOUT_MS - Date.now();
+          return (isRetry ? this.retrySemaphore : this.globalSemaphore).run(async (granted) => {
+            if (host.generation !== generation) return null;
+            // A new port that got no slot is unknown, not unreachable: leave it for the next poll
+            if (!granted && !isRetry) return null;
+            // The clock starts here, so queueing is never mistaken for a dead engine. A retry
+            // that got no slot sends nothing and stays reported as unreachable.
             const probed = await this.probePort(
               node,
               probeDirectHost,
               target,
               containers,
-              deadlineMs,
+              !isRetry ? Date.now() + PROBE_DEADLINE_MS : granted ? budgetEndMs : 0,
             );
+            if (granted && host.generation === generation) {
+              const answered = probed !== null && probed.engine.httpReachable !== false;
+              failedAt.set(target.port, answered ? 0 : Date.now());
+            }
             if (!probed) return null;
             const { engine, directNonLoopbackHosts } = probed;
             const { bindAddress, endpoint } = resolveListeningEndpoint(
@@ -2693,9 +2758,12 @@ export class EngineProbe {
               engine.directHttpReachable = directOk;
             }
             return engine;
-          }),
-        );
-      }),
+          }, maxWaitMs);
+        }),
+      ]),
+    );
+    const settled = await Promise.allSettled(
+      targets.map((target) => probes.get(target.port)!),
     );
 
     const engines: EngineSnapshot[] = [];
@@ -2790,7 +2858,7 @@ export class EngineProbe {
       return { res: null, via: "direct", directHostProbed: null };
     }
 
-    const reqTimeoutMs = Math.min(1800, remainingMs);
+    const reqTimeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, remainingMs);
     const isLocalNode = Boolean(node.isLocal || node.connection === "local");
     const preferredLoopback = target.loopbackHost ?? "127.0.0.1";
 
