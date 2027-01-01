@@ -16,6 +16,7 @@ import { WsSnapshotBroadcaster, type WsClientSocket } from '../server/wsStream.t
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BASE_TS = Date.UTC(2026, 6, 15, 12, 0, 0);
 const TICK_MS = 2500;
+const HIDDEN_COMMIT_MS = 60_000;
 
 interface ClusterView {
   snapshot: ClusterSnapshot | null;
@@ -97,13 +98,14 @@ class FakeDocument extends EventTarget {
 }
 
 const fakeDocument = new FakeDocument();
+const windowEvents = new EventTarget();
 Object.assign(globalThis, {
   window: globalThis,
   document: fakeDocument,
   location: new URL('http://192.0.2.10:5555/'),
   HTMLIFrameElement: class {},
-  addEventListener: () => {},
-  removeEventListener: () => {},
+  addEventListener: windowEvents.addEventListener.bind(windowEvents),
+  removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
 });
 const mountPromise = loadMount();
 
@@ -183,6 +185,7 @@ async function startApp(t: TestContext, options: { hidden?: boolean } = {}) {
   });
 
   const commits: ClusterView[] = [];
+  const hooks = { duringCommit: () => {} };
   const unmount = mount(
     {
       nodeType: 1,
@@ -194,6 +197,7 @@ async function startApp(t: TestContext, options: { hidden?: boolean } = {}) {
     },
     (view) => {
       commits.push(view);
+      hooks.duringCommit();
     },
   );
   t.after(async () => {
@@ -207,6 +211,7 @@ async function startApp(t: TestContext, options: { hidden?: boolean } = {}) {
     server,
     requests,
     commits,
+    hooks,
     view: () => commits[commits.length - 1],
     latest: () => JSON.parse(JSON.stringify(clusterManager.getLastSnapshot())) as ClusterSnapshot,
     openSockets: () => server.sockets.filter((ws) => ws.readyState === 1),
@@ -239,8 +244,8 @@ test('hidden tab renders nothing for stream updates and catches up in one synchr
   const requestsBefore = app.requests.length;
   fakeDocument.setHidden(true);
   const before = app.commits.length;
-  for (let i = 0; i < 40; i++) await app.step();
-  assert.equal(app.commits.length, before, 'hidden tab must not commit');
+  for (let i = 1; i < HIDDEN_COMMIT_MS / TICK_MS; i++) await app.step();
+  assert.equal(app.commits.length, before, 'hidden tab must not commit between its slow renders');
 
   // No await: the commit has to land inside the event, before the browser can paint.
   fakeDocument.setHidden(false);
@@ -260,10 +265,72 @@ test('hidden tab renders nothing for stream updates and catches up in one synchr
 
 test('tab that loads hidden shows the current snapshot on first view', async (t) => {
   const app = await startApp(t, { hidden: true });
-  await app.step();
-  assert.equal(app.view().snapshot, null);
+  for (let i = 0; i < 4; i++) await app.step();
   fakeDocument.setHidden(false);
   assertCaughtUp(app);
+});
+
+test('page that stays hidden by mistake is never more than one slow render behind', async (t) => {
+  const app = await startApp(t);
+  fakeDocument.hidden = true;
+  const before = app.commits.length;
+  const steps = (5 * HIDDEN_COMMIT_MS) / TICK_MS;
+  for (let i = 0; i < steps; i++) {
+    await app.step();
+    const ageMs = Date.now() - app.view().snapshot!.generatedAt;
+    assert.ok(ageMs <= HIDDEN_COMMIT_MS + TICK_MS, `view is ${ageMs} ms old`);
+    assert.equal(app.view().isStale, false);
+  }
+  assert.equal(app.commits.length, before + 5);
+});
+
+test('missing visibilitychange is repaired by the next update without a false stale state', async (t) => {
+  const app = await startApp(t);
+  fakeDocument.setHidden(true);
+  for (let i = 0; i < 12; i++) await app.step();
+  const before = app.commits.length;
+
+  fakeDocument.hidden = false;
+  await app.step();
+  assert.deepStrictEqual(app.view().snapshot, app.latest());
+  assert.ok(app.commits.length > before);
+  assert.ok(app.commits.slice(before).every((view) => !view.isStale));
+});
+
+for (const type of ['focus', 'pageshow']) {
+  test(`${type} catches up before a late visibilitychange, which then adds no render`, async (t) => {
+    const app = await startApp(t);
+    fakeDocument.setHidden(true);
+    for (let i = 0; i < 12; i++) await app.step();
+    const before = app.commits.length;
+
+    windowEvents.dispatchEvent(new Event(type));
+    assert.equal(app.commits.length, before + 1);
+    assertCaughtUp(app);
+
+    fakeDocument.setHidden(false);
+    windowEvents.dispatchEvent(new Event(type));
+    await settle();
+    assert.equal(app.commits.length, before + 1, 'an up-to-date page must not render again');
+  });
+}
+
+test('tab shown while React is already committing still ends on the latest values', async (t) => {
+  const app = await startApp(t);
+  const warnings = t.mock.method(console, 'error', () => {});
+  fakeDocument.setHidden(true);
+  for (let i = 0; i < 12; i++) await app.step();
+
+  let fired = 0;
+  app.hooks.duringCommit = () => {
+    if (fired++ === 0) fakeDocument.setHidden(false);
+  };
+  app.openSockets()[0].drop(1006); // the connection change is the commit in progress
+  await settle();
+  assert.ok(fired > 1, 'catch-up must follow the interrupted commit');
+  assertCaughtUp(app);
+  assert.equal(app.openSockets().length, 1);
+  assert.match(String(warnings.mock.calls[0]?.arguments[0]), /flushSync was called from inside/);
 });
 
 test('HTTP fallback and reconnect run while hidden, and a waiting reconnect starts on return', async (t) => {
@@ -279,8 +346,8 @@ test('HTTP fallback and reconnect run while hidden, and a waiting reconnect star
   fakeDocument.setHidden(false);
   assert.equal(app.view().isStale, true, 'a real outage must still read as stale');
   assert.equal(app.view().lastReceivedAt, receivedBefore);
-  await settle();
   fakeDocument.setHidden(true);
+  await app.step();
 
   // The server is back, but the reconnect backoff has not elapsed yet.
   app.server.up = true;
