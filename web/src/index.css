@@ -317,14 +317,3 @@
     animation: none;
   }
 }
-
-/* Loading spinner for lazy views: hidden for the first 200 ms so fast chunk loads do not flicker */
-@keyframes chunk-spinner-in {
-  from {
-    opacity: 0;
-  }
-}
-
-.chunk-spinner {
-  animation: chunk-spinner-in 150ms 200ms backwards;
-}

@@ -57,8 +57,7 @@ export function createSnapshotHandler(
 
 /**
  * Serves Vite's content-hashed `assets/` directory, preferring the `.br` / `.gz` siblings written
- * at build time and falling back to the plain file. Unknown files end in a 404 rather than the SPA
- * page, so a tab from an older build sees a failed chunk instead of HTML.
+ * at build time and falling back to the plain file. Unknown files are passed on to the next handler.
  */
 export function createAssetsHandler(assetsDir: string): express.RequestHandler {
   const serve = express.static(assetsDir, {
@@ -84,11 +83,8 @@ export function createAssetsHandler(assetsDir: string): express.RequestHandler {
 
     const tryNext = (err?: unknown): void => {
       const candidate = candidates.shift();
-      if (err) {
+      if (err || candidate === undefined) {
         next(err);
-      } else if (candidate === undefined) {
-        res.status(404).setHeader("Cache-Control", "no-store");
-        res.type("text").send("Not found");
       } else {
         req.url = candidate;
         serve(req, res, tryNext);

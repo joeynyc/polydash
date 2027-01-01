@@ -1,6 +1,5 @@
 import { AppShell } from './components/AppShell';
 import { AuthGate } from './components/AuthGate';
-import { lazyChunk } from './lib/lazyChunk';
 import {
   matchFleetMetricRoute,
   matchNodeRoute,
@@ -10,20 +9,19 @@ import {
 } from './lib/router';
 import { ThemeProvider } from './lib/theme';
 import { ClusterProvider, useClusterData } from './lib/useClusterData';
+import { ActivityPage } from './pages/ActivityPage';
+import { ComparePage } from './pages/ComparePage';
+import { EfficiencyPage } from './pages/EfficiencyPage';
+import { EnergyPage } from './pages/EnergyPage';
+import { EnginesPage } from './pages/EnginesPage';
+import { FleetManagePage } from './pages/FleetManagePage';
+import { FleetMetricPage } from './pages/FleetMetricPage';
+import { KioskPage } from './pages/KioskPage';
+import { MissionsPage } from './pages/MissionsPage';
+import { NodeDetailPage } from './pages/NodeDetailPage';
 import { OverviewPage } from './pages/OverviewPage';
-
-const ActivityPage = lazyChunk(() => import('./pages/ActivityPage').then((m) => m.ActivityPage));
-const ComparePage = lazyChunk(() => import('./pages/ComparePage').then((m) => m.ComparePage));
-const EfficiencyPage = lazyChunk(() => import('./pages/EfficiencyPage').then((m) => m.EfficiencyPage));
-const EnergyPage = lazyChunk(() => import('./pages/EnergyPage').then((m) => m.EnergyPage));
-const EnginesPage = lazyChunk(() => import('./pages/EnginesPage').then((m) => m.EnginesPage));
-const FleetManagePage = lazyChunk(() => import('./pages/FleetManagePage').then((m) => m.FleetManagePage));
-const FleetMetricPage = lazyChunk(() => import('./pages/FleetMetricPage').then((m) => m.FleetMetricPage));
-const KioskPage = lazyChunk(() => import('./pages/KioskPage').then((m) => m.KioskPage));
-const MissionsPage = lazyChunk(() => import('./pages/MissionsPage').then((m) => m.MissionsPage));
-const NodeDetailPage = lazyChunk(() => import('./pages/NodeDetailPage').then((m) => m.NodeDetailPage));
-const TokensPage = lazyChunk(() => import('./pages/TokensPage').then((m) => m.TokensPage));
-const TopologyPage = lazyChunk(() => import('./pages/TopologyPage').then((m) => m.TopologyPage));
+import { TokensPage } from './pages/TokensPage';
+import { TopologyPage } from './pages/TopologyPage';
 
 function PageSwitch() {
   const pathname = useLocation();

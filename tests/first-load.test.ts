@@ -9,9 +9,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import express from 'express';
+import { ConfigStore } from '../server/config.ts';
 import { createAssetsHandler, createSnapshotHandler } from '../server/contentEncoding.ts';
 import { createDemoCluster } from '../server/demoFixture.ts';
-import { claimReloadForNewBuild, markChunkLoaded } from '../web/src/lib/chunkRecovery.ts';
+import { ClusterManager } from '../server/store/clusterManager.ts';
+import type { ClusterSnapshot, NodeSnapshot } from '../shared/types.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -147,11 +149,10 @@ test('Assets negotiate prebuilt encodings with correct headers, conditional and 
       const badRange = await request(port, '/assets/plain-abc123.css', { Range: 'bytes=900-' });
       assert.equal(badRange.status, 416);
 
-      for (const missing of ['/assets/gone-old456.js', '/assets/', '/assets/%2e%2e/index.html', '/assets/%zz']) {
+      for (const missing of ['/assets/gone-old456.js', '/assets/', '/assets/%2e%2e/index.html', '/assets/app-abc123.js/']) {
         const res = await request(port, missing, { 'Accept-Encoding': 'gzip, br' });
         assert.equal(res.status, 404, missing);
-        assert.equal(res.headers['cache-control'], 'no-store');
-        assert.doesNotMatch(res.headers['content-type'] ?? '', /html/);
+        assert.doesNotMatch(res.headers['cache-control'] ?? '', /immutable/, missing);
       }
     });
   } finally {
@@ -225,7 +226,7 @@ async function startServer(cwd: string, env: NodeJS.ProcessEnv): Promise<{ child
   throw new Error('Server did not become healthy');
 }
 
-test('Live server: missing assets 404 instead of the SPA page, index.html revalidates, auth and config stay uncompressed', async () => {
+test('Live server: only real assets are cached long-term, index.html revalidates, auth and config stay uncompressed', async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-first-load-'));
   writeDist(path.join(cwd, 'web', 'dist'));
   const adminToken = 'test-admin-first-load-token';
@@ -236,11 +237,12 @@ test('Live server: missing assets 404 instead of the SPA page, index.html revali
   });
   const accept = { 'Accept-Encoding': 'gzip, deflate, br' };
   try {
-    const missing = await request(port, '/assets/index-old.js', accept);
-    assert.equal(missing.status, 404);
-    assert.doesNotMatch(missing.body.toString('utf8'), /<div id="root">/);
+    const asset = await request(port, '/assets/app-abc123.js', accept);
+    assert.equal(decode(asset), JS);
+    assert.match(asset.headers['cache-control'] ?? '', /immutable/);
 
-    for (const route of ['/', '/tokens']) {
+    // A missing asset still gets the app page; it must never be cached under the asset's URL
+    for (const route of ['/', '/tokens', '/assets/index-old.js?v=1']) {
       const page = await request(port, route, accept);
       assert.equal(page.status, 200);
       assert.match(page.body.toString('utf8'), /<div id="root">/);
@@ -289,33 +291,34 @@ test('Live server: missing assets 404 instead of the SPA page, index.html revali
   }
 });
 
-test('A failed chunk reloads an outdated tab at most once and never without working sessionStorage', () => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
-  const install = (value: unknown) =>
-    Object.defineProperty(globalThis, 'sessionStorage', { value, configurable: true, writable: true });
-  const items = new Map<string, string>();
-  const oldEntry = '/assets/index-old.js';
-  const newHtml = '<script type="module" src="/assets/index-new.js"></script>';
+test('A published ClusterManager snapshot never changes afterwards, so its cached body cannot go stale', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polydash-published-'));
+  const file = (name: string) => path.join(dir, name);
+  const demo = createDemoCluster();
+  const configStore = new ConfigStore({ filePath: file('nodes.json') });
+  const manager = new ClusterManager(configStore, {
+    historyFilePath: file('history.json'),
+    tokensFilePath: file('tokens.json'),
+    activityFilePath: file('activity.json'),
+  });
+  const assemble = (
+    manager as unknown as { assembleSnapshot(nodes: NodeSnapshot[]): ClusterSnapshot }
+  ).assembleSnapshot.bind(manager);
+  const tick = (seq: number) => {
+    const nodes = structuredClone(demo.clusterManager.stepTick().nodes);
+    for (const node of nodes) node.sampleSeq = seq;
+    return assemble(nodes);
+  };
   try {
-    install({
-      getItem: (key: string) => items.get(key) ?? null,
-      setItem: (key: string, value: string) => void items.set(key, value),
-      removeItem: (key: string) => void items.delete(key),
-    });
-    // Same build still live (dropped connection): no reload, and the claim is not used up
-    assert.equal(claimReloadForNewBuild('/assets/index-new.js', newHtml), false);
-    assert.equal(claimReloadForNewBuild(null, newHtml), false);
-    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), true);
-    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), false);
-    // A later deploy may reload again once a chunk has loaded in between
-    markChunkLoaded();
-    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), true);
-
-    install(undefined);
-    assert.equal(claimReloadForNewBuild(oldEntry, newHtml), false);
-    assert.doesNotThrow(markChunkLoaded);
+    tick(1);
+    const published = tick(2);
+    const body = JSON.stringify(published);
+    assert.ok(published.nodes.every((node) => node.recentHistory.length === 2));
+    assert.ok(published.tokenTotals.length > 0);
+    for (let seq = 3; seq < 8; seq++) assert.notEqual(JSON.stringify(tick(seq)), body);
+    assert.equal(JSON.stringify(published), body);
   } finally {
-    if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
-    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    await manager.dispose(1000);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

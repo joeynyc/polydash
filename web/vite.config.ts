@@ -75,11 +75,5 @@ export default defineConfig({
     outDir: 'dist',
     sourcemap: false,
     target: 'es2022',
-    rollupOptions: {
-      output: {
-        // One chunk for libraries; otherwise every shared icon becomes its own 0.3 kB request.
-        manualChunks: (id) => (id.includes('node_modules') ? 'vendor' : undefined),
-      },
-    },
   },
 });
