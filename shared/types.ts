@@ -419,6 +419,8 @@ export interface EngineSnapshot {
   /** True ONLY when a direct HTTP probe against the advertised non-loopback endpoint succeeded. */
   directHttpReachable?: boolean;
   containerName?: string | null;
+  /** Set ONLY when this poll could not check the engine in time: when its last known state was read. */
+  observedAt?: number;
   extra?: Record<string, unknown>;
 }
 

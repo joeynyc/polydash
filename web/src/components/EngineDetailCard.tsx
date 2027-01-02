@@ -215,6 +215,9 @@ export function EngineDetailCard({
           {!isNodeOffline && engine.httpReachable === false && (
             <Pill tone="warning">HTTP unreachable</Pill>
           )}
+          {!isNodeOffline && !nodeStale && engine.observedAt !== undefined && (
+            <Pill tone="warning">Last checked {fmtRelativeTime(engine.observedAt)}</Pill>
+          )}
           {ctxStr && <Pill>{ctxStr}</Pill>}
           {kvCacheDtype && <Pill>{kvCacheDtype.toUpperCase()}</Pill>}
           {aneCompileMode !== null && <Pill tone="info">ANE Mode-{aneCompileMode}</Pill>}

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   MAX_PLAUSIBLE_DECODE_TPS,
   MAX_PLAUSIBLE_PREFILL_TPS,
+  NODE_STALE_MS,
   type ContainerInfo,
   type EngineBackend,
   type EngineSnapshot,
@@ -159,8 +160,15 @@ interface ModelActivityRecord {
 const RECENT_ACTIVE_WINDOW_MS = 20_000;
 const MAX_CANDIDATE_PORTS = 12; // Cap probed ports per node (H8)
 const MAX_CONCURRENT_PER_HOST = 3; // Per-host probe concurrency cap (H8)
-const MAX_CONCURRENT_GLOBAL = 8; // Global probe concurrency cap (H8)
-const NODE_DISCOVERY_DEADLINE_MS = 6_000; // Per-node overall discovery deadline (H8)
+// Global probe concurrency caps (H8). SSH has its own, lower cap because every request
+// costs a process. Ports that gave no answer last time are first asked one question from
+// the retry slots, so hung engines never hold the slots working ones need.
+const MAX_CONCURRENT_GLOBAL = 64;
+const MAX_CONCURRENT_SSH = 16;
+const MAX_CONCURRENT_RETRIES = 32;
+const MAX_CONCURRENT_SSH_RETRIES = 24;
+const PROBE_DEADLINE_MS = 6_000; // One port's probe; also one node's poll budget for queueing (H8)
+const MAX_REQUEST_TIMEOUT_MS = 1_800;
 const DIRECT_BREAKER_THRESHOLD = 3;
 const DIRECT_BREAKER_COOLDOWN_MS = 60_000; // Half-open retry after 60s (M6)
 const PROBE_STATE_TTL_MS = 30 * 60 * 1000; // 30m TTL eviction (M11)
@@ -187,25 +195,76 @@ class AsyncSemaphore {
     this.limit = Math.max(1, limit);
   }
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => {
-        this.queue.push(resolve);
-      });
-    }
-    this.active += 1;
+  /** Calls `fn(false)` without a slot when none frees up within `maxWaitMs`. */
+  async run<T>(
+    fn: (granted: boolean) => Promise<T>,
+    maxWaitMs = Infinity,
+  ): Promise<T> {
+    const granted = await this.acquire(maxWaitMs);
     try {
-      return await fn();
+      return await fn(granted);
     } finally {
-      this.active -= 1;
-      const next = this.queue.shift();
-      if (next) next();
+      if (granted) this.release();
     }
+  }
+
+  tryAcquire(): boolean {
+    if (this.active >= this.limit) return false;
+    this.active += 1;
+    return true;
+  }
+
+  release(): void {
+    // Hand the slot straight to the next waiter so `active` never exceeds `limit`
+    const next = this.queue.shift();
+    if (next) next();
+    else this.active -= 1;
+  }
+
+  private async acquire(maxWaitMs: number): Promise<boolean> {
+    if (maxWaitMs <= 0) return false;
+    if (this.tryAcquire()) return true;
+    return new Promise((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const grant = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      this.queue.push(grant);
+      if (maxWaitMs !== Infinity) {
+        timer = setTimeout(() => {
+          this.queue.splice(this.queue.indexOf(grant), 1);
+          resolve(false);
+        }, maxWaitMs);
+      }
+    });
   }
 
   isIdle(): boolean {
     return this.active === 0 && this.queue.length === 0;
   }
+}
+
+interface SlotPool {
+  direct: AsyncSemaphore;
+  ssh: AsyncSemaphore;
+}
+
+/** What a port's last completed probe found. */
+interface PortState {
+  at: number;
+  /** False when nothing at all answered over HTTP. */
+  answered: boolean;
+  /** True when the last poll ran out of time before reaching this port. */
+  missed: boolean;
+  engine: EngineSnapshot | null;
+}
+
+interface HostProbeState {
+  slots: AsyncSemaphore;
+  ports: Map<number, PortState>;
+  /** Bumped by removeNode() so probes still queued for the old target are dropped. */
+  generation: number;
 }
 
 interface ProbeTarget {
@@ -215,6 +274,33 @@ interface ProbeTarget {
   processHint: string | null;
   pids: number[];
   priority: number;
+  /** Set by fetchEndpoint() once any request got an HTTP response. */
+  answered?: boolean;
+  /** Takes an SSH slot for the rest of this probe; false when none is free. */
+  claimSsh?: () => boolean;
+}
+
+/** Last known state of a port that could not be probed in time; live rates are unknown, not repeated. */
+function carryForward(engine: EngineSnapshot, observedAt: number): EngineSnapshot {
+  return {
+    ...engine,
+    observedAt,
+    decodeTps: null,
+    prefillTps: null,
+    cachedPrefillTps: null,
+    activeRequests: null,
+    queuedRequests: null,
+    currentlyActiveModels: [],
+    perfHistoryEvents: undefined,
+    slots: {
+      total: engine.slots.total,
+      running: null,
+      waiting: null,
+      prefilling: null,
+      decoding: null,
+      idle: null,
+    },
+  };
 }
 
 function safeNormalizeHost(host: string | null | undefined): string | null {
@@ -2151,17 +2237,28 @@ export class EngineProbe {
   >();
   private modelActivity = new Map<string, Map<string, ModelActivityRecord>>();
   private directBreaker = new Map<string, DirectBreakerState>();
-  private globalSemaphore = new AsyncSemaphore(MAX_CONCURRENT_GLOBAL);
-  private hostSemaphores = new Map<string, AsyncSemaphore>();
+  private probeSlots: SlotPool = {
+    direct: new AsyncSemaphore(MAX_CONCURRENT_GLOBAL),
+    ssh: new AsyncSemaphore(MAX_CONCURRENT_SSH),
+  };
+  private retrySlots: SlotPool = {
+    direct: new AsyncSemaphore(MAX_CONCURRENT_RETRIES),
+    ssh: new AsyncSemaphore(MAX_CONCURRENT_SSH_RETRIES),
+  };
+  private hosts = new Map<string, HostProbeState>();
   private lastPruneTs = 0;
 
-  private getHostSemaphore(nodeId: string): AsyncSemaphore {
-    let sem = this.hostSemaphores.get(nodeId);
-    if (!sem) {
-      sem = new AsyncSemaphore(MAX_CONCURRENT_PER_HOST);
-      this.hostSemaphores.set(nodeId, sem);
+  private getHost(nodeId: string): HostProbeState {
+    let host = this.hosts.get(nodeId);
+    if (!host) {
+      host = {
+        slots: new AsyncSemaphore(MAX_CONCURRENT_PER_HOST),
+        ports: new Map(),
+        generation: 0,
+      };
+      this.hosts.set(nodeId, host);
     }
-    return sem;
+    return host;
   }
 
   resetLlamaSlotState(key?: string): void {
@@ -2198,9 +2295,12 @@ export class EngineProbe {
     for (const k of Array.from(this.directBreaker.keys())) {
       if (k.startsWith(prefix)) this.directBreaker.delete(k);
     }
-    const sem = this.hostSemaphores.get(nodeId);
-    if (sem && sem.isIdle()) {
-      this.hostSemaphores.delete(nodeId);
+    const host = this.hosts.get(nodeId);
+    if (host?.slots.isIdle()) {
+      this.hosts.delete(nodeId);
+    } else if (host) {
+      host.generation += 1;
+      host.ports.clear();
     }
   }
 
@@ -2309,11 +2409,11 @@ export class EngineProbe {
       return newest;
     });
 
-    // 4. Prune idle host semaphores if map grows large
-    if (this.hostSemaphores.size > 64) {
-      for (const [nodeId, sem] of this.hostSemaphores.entries()) {
-        if (sem.isIdle()) {
-          this.hostSemaphores.delete(nodeId);
+    // 4. Prune hosts that were removed mid-probe if map grows large
+    if (this.hosts.size > 64) {
+      for (const [nodeId, host] of this.hosts.entries()) {
+        if (host.slots.isIdle() && host.ports.size === 0) {
+          this.hosts.delete(nodeId);
         }
       }
     }
@@ -2630,22 +2730,34 @@ export class EngineProbe {
         ? validEndpointHost
         : validDirectHost;
 
-    const deadlineMs = now + NODE_DISCOVERY_DEADLINE_MS;
-    const hostSem = this.getHostSemaphore(node.id);
+    const host = this.getHost(node.id);
+    const { ports, generation } = host;
+    for (const port of ports.keys()) {
+      if (!targets.some((t) => t.port === port)) ports.delete(port);
+    }
+    const budgetEndMs = now + PROBE_DEADLINE_MS;
+    // Working ports first (missed ones ahead), then new ports, then silent ones, oldest first
+    const rank = (t: ProbeTarget) => {
+      const state = ports.get(t.port);
+      if (!state) return 2;
+      if (!state.answered) return state.at;
+      return state.missed ? 0 : 1;
+    };
+    const probeOrder = targets.toSorted((a, b) => rank(a) - rank(b));
 
-    const settled = await Promise.allSettled(
-      targets.map(async (target) => {
-        if (Date.now() >= deadlineMs) return null;
-        return hostSem.run(() =>
-          this.globalSemaphore.run(async () => {
-            if (Date.now() >= deadlineMs) return null;
-            const probed = await this.probePort(
-              node,
-              probeDirectHost,
-              target,
-              containers,
-              deadlineMs,
-            );
+    const probes = new Map(
+      probeOrder.map((target) => [
+        target.port,
+        host.slots.run(() =>
+          this.probeWhenFree(
+            node,
+            probeDirectHost,
+            target,
+            containers,
+            host,
+            generation,
+            budgetEndMs,
+          ).then((probed) => {
             if (!probed) return null;
             const { engine, directNonLoopbackHosts } = probed;
             const { bindAddress, endpoint } = resolveListeningEndpoint(
@@ -2694,8 +2806,11 @@ export class EngineProbe {
             }
             return engine;
           }),
-        );
-      }),
+        ),
+      ]),
+    );
+    const settled = await Promise.allSettled(
+      targets.map((target) => probes.get(target.port)!),
     );
 
     const engines: EngineSnapshot[] = [];
@@ -2771,6 +2886,128 @@ export class EngineProbe {
     return engines;
   }
 
+  /** Non-loopback host this port can be asked on without SSH, if any. */
+  private directRoute(
+    node: NodeConfig,
+    directHost: string | null,
+    target: ProbeTarget,
+  ): string | null {
+    const host = target.loopbackOnly ? null : safeNormalizeHost(directHost);
+    return host !== null && !isLoopbackBind(host) ? host : null;
+  }
+
+  /** Runs `fn` holding one slot; a direct probe that falls back to SSH must also get an SSH slot. */
+  private withSlot<T>(
+    target: ProbeTarget,
+    pool: SlotPool,
+    overSsh: boolean,
+    maxWaitMs: number,
+    fn: (granted: boolean) => Promise<T>,
+  ): Promise<T> {
+    return (overSsh ? pool.ssh : pool.direct).run(async (granted) => {
+      let claimed: boolean | undefined;
+      target.claimSsh = () => overSsh || (claimed ??= pool.ssh.tryAcquire());
+      try {
+        return await fn(granted);
+      } finally {
+        if (claimed) pool.ssh.release();
+      }
+    }, maxWaitMs);
+  }
+
+  /** One cheap question to a silent port. Null when no slot came free in time. */
+  private isAnswering(
+    node: NodeConfig,
+    directHost: string | null,
+    target: ProbeTarget,
+    maxWaitMs: number,
+  ): Promise<boolean | null> {
+    const key = `${node.id}:${target.port}`;
+    const route = this.directRoute(node, directHost, target);
+    const isLocalNode = Boolean(node.isLocal || node.connection === "local");
+    return this.withSlot(target, this.retrySlots, !isLocalNode && !route, maxWaitMs, async (granted) => {
+      if (!granted) return null;
+      const attempts = [
+        this.fetchEndpoint(node, directHost, target, "/health", Date.now() + PROBE_DEADLINE_MS).then(
+          (out) => out.res !== null,
+        ),
+      ];
+      // An open breaker sends fetchEndpoint() to SSH only; ask directly as well
+      if (route && (this.directBreaker.get(key)?.openUntil ?? 0) > Date.now()) {
+        attempts.push(
+          directHttpGet(route, target.port, "/health", MAX_REQUEST_TIMEOUT_MS).then((res) => {
+            if (res) this.directBreaker.delete(key);
+            return res !== null;
+          }),
+        );
+      }
+      return (await Promise.all(attempts)).some(Boolean);
+    });
+  }
+
+  /**
+   * Probes a port once a slot is free. Queueing is never mistaken for a dead engine: the
+   * clock starts with the slot, and a port that got none in time keeps its last known state.
+   */
+  private async probeWhenFree(
+    node: NodeConfig,
+    directHost: string | null,
+    target: ProbeTarget,
+    containers: ContainerInfo[],
+    host: HostProbeState,
+    generation: number,
+    budgetEndMs: number,
+  ): ReturnType<EngineProbe["probePort"]> {
+    const removed = () => host.generation !== generation;
+    const maxWaitMs = () => budgetEndMs - MAX_REQUEST_TIMEOUT_MS - Date.now();
+    if (removed()) return null;
+    const known = host.ports.get(target.port);
+    const needsSsh = () =>
+      !node.isLocal &&
+      node.connection !== "local" &&
+      (!this.directRoute(node, directHost, target) ||
+        (this.directBreaker.get(`${node.id}:${target.port}`)?.openUntil ?? 0) > 0);
+    // Silent ports, and new ones that would cost several processes, get one question first
+    if (known ? !known.answered : needsSsh()) {
+      const answering = await this.isAnswering(node, directHost, target, maxWaitMs());
+      if (removed()) return null;
+      if (!answering) {
+        if (answering === false) {
+          host.ports.set(target.port, { at: Date.now(), answered: false, missed: false, engine: null });
+        } else if (!known) {
+          return null; // Unknown, not unreachable: leave it for the next poll
+        }
+        // An expired deadline sends nothing and reports the process as unreachable
+        return this.probePort(node, directHost, target, containers, 0);
+      }
+    }
+    return this.withSlot(target, this.probeSlots, needsSsh(), maxWaitMs(), async (granted) => {
+      if (removed()) return null;
+      if (!granted) {
+        if (!known) return null;
+        if (!known.answered || Date.now() - known.at > NODE_STALE_MS) {
+          return this.probePort(node, directHost, target, containers, 0);
+        }
+        known.missed = true;
+        return known.engine
+          ? { engine: carryForward(known.engine, known.at), directNonLoopbackHosts: new Set<string>() }
+          : null;
+      }
+      target.answered = false;
+      const deadlineMs = Date.now() + PROBE_DEADLINE_MS;
+      const probed = await this.probePort(node, directHost, target, containers, deadlineMs);
+      if (!removed()) {
+        host.ports.set(target.port, {
+          at: Date.now(),
+          answered: target.answered,
+          missed: false,
+          engine: probed && { ...probed.engine },
+        });
+      }
+      return probed;
+    });
+  }
+
   private async fetchEndpoint(
     node: NodeConfig,
     directHost: string | null,
@@ -2790,7 +3027,7 @@ export class EngineProbe {
       return { res: null, via: "direct", directHostProbed: null };
     }
 
-    const reqTimeoutMs = Math.min(1800, remainingMs);
+    const reqTimeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, remainingMs);
     const isLocalNode = Boolean(node.isLocal || node.connection === "local");
     const preferredLoopback = target.loopbackHost ?? "127.0.0.1";
 
@@ -2836,6 +3073,7 @@ export class EngineProbe {
           breaker.halfOpenInFlight = false;
           breaker.lastTouchedAt = Date.now();
           this.directBreaker.set(key, breaker);
+          target.answered = true;
           return {
             res,
             via: "direct",
@@ -2885,6 +3123,7 @@ export class EngineProbe {
           );
         }
       }
+      if (res) target.answered = true;
       return {
         res,
         via: "direct",
@@ -2894,13 +3133,18 @@ export class EngineProbe {
 
     // Fallback to SSH curl (strictly validating host/user/port before SSH invocation — C1)
     const sshRemainingMs = deadlineMs - Date.now();
-    if (sshRemainingMs < 500 || safeNormalizeHost(node.host) === null) {
+    if (
+      sshRemainingMs < 500 ||
+      safeNormalizeHost(node.host) === null ||
+      target.claimSsh?.() === false
+    ) {
       return { res: null, via: "ssh-tunnel", directHostProbed: null };
     }
     const sshTimeoutSec = Math.max(1, Math.min(2, Math.floor(sshRemainingMs / 1000)));
     const res = await sshHttpGet(node, target.port, urlPath, sshTimeoutSec, {
       probeHost: preferredLoopback,
     });
+    if (res) target.answered = true;
     return { res, via: "ssh-tunnel", directHostProbed: null };
   }
 
