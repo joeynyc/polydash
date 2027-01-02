@@ -6,4 +6,6 @@ export interface NodeCollector {
   poll(): Promise<NodeSnapshot>;
   getLastSnapshot(): NodeSnapshot;
   dispose(): void;
+  /** Set by the scheduler. Called once, if the first port discovery lands too late for the poll that began it. */
+  onLateDiscovery?: () => void;
 }

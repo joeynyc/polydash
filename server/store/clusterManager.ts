@@ -80,6 +80,10 @@ interface NodeSchedulerEntry {
   collector: NodeCollector;
   inFlight: boolean;
   timer: NodeJS.Timeout | null;
+  /** `performance.now()` time of the next regular poll. */
+  nextPollAt: number;
+  /** Next poll is the node's first, or the one extra poll right after its first port discovery. */
+  startupPoll: boolean;
   wakeRequested: boolean;
   waiters: Array<() => void>;
 }
@@ -255,6 +259,11 @@ function collectorIdentityChanged(prev: NodeConfig, next: NodeConfig): boolean {
 }
 
 const MIN_POWER_METER_POLL_INTERVAL_MS = 3000;
+/** Shortest wait that groups startup results into one early frame, and its share per node. */
+const EARLY_BROADCAST_DELAY_MS = 100;
+const EARLY_BROADCAST_DELAY_PER_NODE_MS = 5;
+/** Extra startup polls wait while this many startup polls run, so large fleets show hardware first. */
+const MAX_STARTUP_POLLS = 8;
 
 interface MeterSchedulerEntry {
   meterId: string;
@@ -400,6 +409,8 @@ export class ClusterManager {
 
   private snapshotListeners = new Set<(snap: ClusterSnapshot) => void>();
   private broadcastTimer: NodeJS.Timeout | null = null;
+  private earlyBroadcastTimer: NodeJS.Timeout | null = null;
+  private startupPollsInFlight = 0;
   private running = false;
   private bootstrapped = false;
   private lastSnapshot: ClusterSnapshot | null = null;
@@ -977,8 +988,14 @@ export class ClusterManager {
       collector: this.createCollector(node),
       inFlight: false,
       timer: null,
+      nextPollAt: 0,
+      startupPoll: true,
       wakeRequested: false,
       waiters: [],
+    };
+    entry.collector.onLateDiscovery = () => {
+      entry.startupPoll = true;
+      this.runExtraPolls();
     };
     this.schedulers.set(node.id, entry);
     return entry;
@@ -1005,12 +1022,16 @@ export class ClusterManager {
 
     entry.inFlight = true;
     entry.wakeRequested = false;
+    const startupPoll = entry.startupPoll;
+    entry.startupPoll = false;
+    if (startupPoll) this.startupPollsInFlight += 1;
 
     try {
       await entry.collector.poll();
       if (this.running && this.schedulers.get(entry.nodeId) === entry) {
         // Refresh assembled snapshot after each node completes so fast nodes appear immediately
         this.safePublishSnapshot(false);
+        if (startupPoll) this.broadcastEarly();
       }
     } catch (err) {
       console.error(
@@ -1019,22 +1040,59 @@ export class ClusterManager {
       );
     } finally {
       entry.inFlight = false;
+      if (startupPoll) this.startupPollsInFlight -= 1;
 
       // Notify any pollAll() callers awaiting this node's iteration
       const waiters = entry.waiters.splice(0, entry.waiters.length);
       for (const resolve of waiters) resolve();
 
       if (this.running && this.schedulers.get(entry.nodeId) === entry) {
-        const delay = entry.wakeRequested
-          ? 0
-          : this.configStore.getPollIntervalMs();
+        const now = performance.now();
+        // The extra startup poll does not move the regular poll that was already due
+        const untilDue = startupPoll ? entry.nextPollAt - now : 0;
+        const regularDelay =
+          untilDue > 0 ? untilDue : this.configStore.getPollIntervalMs();
+        entry.nextPollAt = now + regularDelay;
+        const delay = entry.wakeRequested ? 0 : regularDelay;
         entry.wakeRequested = false;
         entry.timer = setTimeout(() => {
           entry.timer = null;
           void this.runNodeLoop(entry);
         }, delay);
       }
+      this.runExtraPolls();
     }
+  }
+
+  /** Polls nodes whose first port discovery landed after their last poll had read its inputs. */
+  private runExtraPolls(): void {
+    for (const entry of this.schedulers.values()) {
+      if (this.startupPollsInFlight >= MAX_STARTUP_POLLS) return;
+      if (entry.startupPoll && !entry.inFlight) void this.runNodeLoop(entry);
+    }
+  }
+
+  /**
+   * Sends a node's startup results without waiting for the broadcast interval. Sends the
+   * snapshot its poll already produced, so nothing is recorded beyond what that poll recorded.
+   */
+  private broadcastEarly(): void {
+    if (this.earlyBroadcastTimer) return;
+    const delayMs = Math.max(
+      EARLY_BROADCAST_DELAY_MS,
+      EARLY_BROADCAST_DELAY_PER_NODE_MS * this.schedulers.size,
+    );
+    this.earlyBroadcastTimer = setTimeout(() => {
+      this.earlyBroadcastTimer = null;
+      if (!this.running) return;
+      try {
+        const snapshot = this.getLastSnapshot();
+        for (const listener of this.snapshotListeners) listener(snapshot);
+      } catch (err) {
+        console.error("[clusterManager] Early broadcast error:", err);
+      }
+    }, delayMs);
+    this.earlyBroadcastTimer.unref();
   }
 
   /**

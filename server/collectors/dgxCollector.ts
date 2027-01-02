@@ -852,6 +852,7 @@ export class DgxCollector implements NodeCollector {
   private consecutiveSlowFailures = 0;
   private lastSnapshot: NodeSnapshot;
   private disposed = false;
+  onLateDiscovery?: () => void;
 
   // Single-flight background slow refresh + cancellation controllers (M4)
   private slowInFlight = false;
@@ -1068,9 +1069,13 @@ export class DgxCollector implements NodeCollector {
       .then((res) => {
         if (this.disposed || this.slowAbort !== ctrl) return;
         const okNow = Date.now();
+        // A poll still waiting for its core output will read these results itself
+        const tooLateForPoll =
+          this.slowLastSuccessAt === 0 && this.coreAbort === null;
         this.parseSlowPoll(res.stdout, okNow);
         this.slowLastSuccessAt = okNow;
         this.consecutiveSlowFailures = 0;
+        if (tooLateForPoll) this.onLateDiscovery?.();
       })
       .catch((err) => {
         if (this.disposed || this.slowAbort !== ctrl || isAbortError(err)) {
