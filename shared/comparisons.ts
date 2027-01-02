@@ -110,19 +110,25 @@ const NEVER_RATE_BACKENDS = new Set<EngineBackend>([
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
 const URL_RE = /\b(?:https?|wss?|ssh|ftp|file):\/\/[^\s"'<>)]+/gi;
-const USERINFO_RE = /\b[^\s/@:()"'<>]+:[^\s/@()"'<>]+@[^\s)"'<>]*/g;
+// In USERINFO_RE, USER_AT_HOST_RE and LOCAL_HOST_RE, `$1` is a run of characters that
+// failed to match from its first word boundary. What follows the run decides the match, so
+// no later start inside it can match either. Consuming the run, and putting it back, keeps
+// hostile input linear instead of rescanning the run from every boundary.
+const USERINFO_RE = /\b(?:[^\s/@:()"'<>]+:[^\s/@()"'<>]+@[^\s)"'<>]*|([^\s/@()"'<>]+))/g;
 const CREDENTIAL_PAIR_RE =
   /\b(?:(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token|secret|password|passwd|pwd|pass|auth|key)\s*[:=]\s*[^\s,;)]+)/gi;
 const SECRET_PREFIX_RE =
   /\b(?:sk-(?:proj|ant|live|test|svcacct|admin|or-v1)-[A-Za-z0-9_-]{4,}|(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}|(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|hf|glpat|xox[baprs])_[A-Za-z0-9_-]{4,}|AIza[0-9A-Za-z_-]{10,})\b/gi;
-const USER_AT_HOST_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const USER_AT_HOST_RE =
+  /\b(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|([A-Za-z0-9._%+-]+))/g;
 const EMBEDDED_FS_PATH_RE =
   /(?:^|[\s([{"'])(?:\/(?:Users|home|tmp|var|opt|etc|mnt|Volumes|root|srv|private|usr|data|models|weights|cache|proc|sys|dev)\/[^\s)\]}"']+|~\/[^\s)\]}"']+|[A-Za-z]:\\[^\s)\]}"']+)/gi;
 const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g;
 const STRICT_IPV4_RE =
   /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const IPV6_RE = /\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b/gi;
-const LOCAL_HOST_RE = /\b[A-Za-z0-9-]+\.(?:local|lan|internal|home|ts\.net)\b(?::\d{1,5})?/gi;
+const LOCAL_HOST_RE =
+  /\b(?:[A-Za-z0-9-]+\.(?:local|lan|internal|home|ts\.net)\b(?::\d{1,5})?|([A-Za-z0-9-]+))/gi;
 const LEADING_FORMULA_RE = /^[\s]*[=+\-@\t\r]/;
 const SAFE_ORG_MODEL_RE =
   /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9][A-Za-z0-9._:@-]{0,127})$/;
@@ -160,13 +166,13 @@ function stripDangerousTokens(raw: string): string {
   return raw
     .replace(CONTROL_CHARS_RE, " ")
     .replace(URL_RE, "")
-    .replace(USERINFO_RE, "")
+    .replace(USERINFO_RE, "$1")
     .replace(CREDENTIAL_PAIR_RE, "")
     .replace(SECRET_PREFIX_RE, "")
-    .replace(USER_AT_HOST_RE, "")
+    .replace(USER_AT_HOST_RE, "$1")
     .replace(EMBEDDED_FS_PATH_RE, " ")
     .replace(IPV4_RE, "")
-    .replace(LOCAL_HOST_RE, "")
+    .replace(LOCAL_HOST_RE, "$1")
     .replace(IPV6_RE, (m) => (m.includes("::") || (m.match(/:/g)?.length ?? 0) >= 3 ? "" : m))
     .replace(/\s+/g, " ")
     .trim();

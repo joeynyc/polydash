@@ -36,6 +36,7 @@ import {
   recordObservationIntoAccumulator,
   resolveUnambiguousModel,
   sanitizeComparisonModelId,
+  sanitizeComparisonString,
   sanitizeComparisonVersion,
   sanitizeCsvCell,
   suggestVersionPairs,
@@ -2262,5 +2263,45 @@ test("Live GET /api/comparisons enforces POLYDASH_AUTH_READ, Cache-Control: no-s
     }
   } finally {
     await stopServer(child);
+  }
+});
+
+test("Shared comparisons: redaction finds secrets and hosts anywhere inside a long run of name characters", () => {
+  const cases: Array<[string, string]> = [
+    // A second address or host can start in the middle of a run, right after the first
+    ["a@b.com-c@d.com tail", "tail"],
+    ["box.local:80-b.local z", "z"],
+    ["x.local:123456-b.local z", "6 z"],
+    // The match starts at the first word boundary, not at the start of the run
+    [".-ops@example.com z", ".- z"],
+    ["my_box-1.lan z", "my_box z"],
+    // A run that cannot match must not hide the credentials that follow it
+    ["abc@u:pw@host/x y", "abc@ y"],
+    ["a:b: c-d:pw@host z", "a:b: z"],
+    ["org/qwen-ops:pw@192.0.2.7:80 z", "org/ z"],
+    // Near misses stay as they are
+    ["qwen-32b_v1.5-ops@example q", "qwen-32b_v1.5-ops@example q"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(sanitizeComparisonString(raw), expected, raw);
+  }
+
+  const filler = "a-".repeat(32_768);
+  for (const secret of [
+    "ops:pw@192.0.2.7:8000",
+    "ops@example.com",
+    "studio-1.lan:8000",
+    "https://ops:pw@example.com/v1",
+    "sk-proj-EXAMPLE_REDACT_ME",
+  ]) {
+    assert.equal(
+      sanitizeComparisonString(`${filler} ${secret} end`, Infinity),
+      `${filler} end`,
+    );
+    // Straddling the 128-character limit: the secret goes before the name is cut
+    assert.equal(
+      sanitizeComparisonModelId(`${"m".repeat(120)} ${secret} end`),
+      `${"m".repeat(120)} end`,
+    );
   }
 });

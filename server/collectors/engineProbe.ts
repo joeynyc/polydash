@@ -260,7 +260,7 @@ function formatEndpointHost(rawHost: string): string | null {
   try {
     return formatHostForUrl(bare);
   } catch {
-    const clean = bare.replace(/^\[+|\]+$/g, "");
+    const clean = bare.replace(/^\[+|(?<!\])\]+$/g, "");
     if (!clean) return null;
     return clean.includes(":") ? `[${clean}]` : clean;
   }
@@ -550,7 +550,7 @@ function isMtplxSnapshotJson(
 
 function sanitizeMtplxModelId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.trim().replace(/\/+$/, "");
+  const trimmed = raw.trim().replace(/(?<!\/)\/+$/, "");
   if (!trimmed || /[\x00-\x1f]/.test(trimmed)) return null;
   if (!/^(?:\/|~\/|\.\.?\/|file:)/.test(trimmed)) return trimmed;
   const cached = /\/models--([^/]+)\/snapshots\//.exec(trimmed);
@@ -1741,7 +1741,7 @@ function parseBindAddrPort(raw: string): number | null {
 }
 
 function stripOuterQuotes(s: string): string {
-  return s.replace(/^['"]+|['"]+$/g, "");
+  return s.replace(/^['"]+|(?<!['"])['"]+$/g, "");
 }
 
 function parsePublishedTcpHostPortMatch(
@@ -5903,7 +5903,7 @@ export class EngineProbe {
       null;
     let version: string | null = rawEngineVersion;
     if (rawEngineVersion) {
-      const semverMatch = /(\d+\.\d+\.\d+(?:[-+][0-9a-zA-Z.]+)?)$/.exec(
+      const semverMatch = /(?<!\d)(\d+\.\d+\.\d+(?:[-+][0-9a-zA-Z.]+)?)$/.exec(
         rawEngineVersion,
       );
       if (semverMatch) version = semverMatch[1];

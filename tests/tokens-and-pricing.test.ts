@@ -7875,3 +7875,15 @@ test('LuceBox luceqwen4-35b-fast and qwen4-35b variants match qwen4-35b-a3b (def
   // Larger Qwen4 MoE models must not match qwen4-35b-a3b
   assert.equal(matchModelPricingProfile('Qwen4-235B-A22B').id, 'qwen-large-moe');
 });
+
+test('pricing: names that repeat a family word still match on its last occurrence', () => {
+  for (const [name, id] of [
+    ['deepseekdistilldeepseek', 'deepseek-v3'],
+    ['deepseekdistill', 'tier-default'],
+    ['nemotron-nemotron-4-nano', 'nemochonk-nano'],
+    ['nemotron\nnemotron nano', 'nemochonk-nano'],
+    ['nemotron-x\nnano', 'nemotron-large'],
+  ]) {
+    assert.equal(matchModelPricingProfile(name).id, id, JSON.stringify(name));
+  }
+});

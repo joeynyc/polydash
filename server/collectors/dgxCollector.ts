@@ -363,10 +363,10 @@ function parseDockerStatus(raw: string): DockerStatus | null {
  */
 function sanitizeExecutableName(raw: string | null | undefined): string {
   if (!raw || typeof raw !== "string") return "";
-  const trimmed = raw.trim().replace(/^["']+|["']+$/g, "");
+  const trimmed = raw.trim().replace(/^["']+|(?<!["'])["']+$/g, "");
   if (!trimmed) return "";
   const firstToken =
-    trimmed.split(/\s+/)[0]?.replace(/^["']+|["']+$/g, "") ?? "";
+    trimmed.split(/\s+/)[0]?.replace(/^["']+|(?<!["'])["']+$/g, "") ?? "";
   if (!firstToken) return "";
   const base = firstToken.split("/").pop() || firstToken;
   return base.slice(0, 120);
@@ -569,7 +569,7 @@ function parseAmdClockMhz(raw: string | undefined): number | null {
   if (!raw) return null;
   const s = raw.trim();
   if (!s) return null;
-  const mhzMatch = /(\d+(?:\.\d+)?)\s*mhz/i.exec(s);
+  const mhzMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*mhz/i.exec(s);
   if (mhzMatch) {
     const n = Number(mhzMatch[1]);
     return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
@@ -2263,7 +2263,7 @@ export class DgxCollector implements NodeCollector {
         ? p[4].split(":")[1].trim()
         : (p[4] || null);
       // rate format: "200 Gb/sec (2X NDR)"
-      const rateMatch = /(\d+(?:\.\d+)?)\s*Gb/i.exec(p[5] || "");
+      const rateMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*Gb/i.exec(p[5] || "");
       const rateGbps = rateMatch ? Number(rateMatch[1]) : null;
       const linkLayer = (p[6] || "").trim() || null;
       const mtu = Number(p[7]) || null;
@@ -2385,7 +2385,7 @@ export class DgxCollector implements NodeCollector {
    */
   private normalizePeerAddrToken(raw: string | undefined): string | null {
     if (!raw) return null;
-    let s = raw.trim().replace(/^["']+|["']+$/g, "");
+    let s = raw.trim().replace(/^["']+|(?<!["'])["']+$/g, "");
     if (!s || s.startsWith("-")) return null;
     s = s.replace(/^(?:https?|tcp|rdma|grpc):\/\//i, "");
     const slash = s.indexOf("/");
@@ -2448,7 +2448,7 @@ export class DgxCollector implements NodeCollector {
     let packDir: string | null = null;
     const packMatch = /--pack[=\s]+(\S+)/i.exec(cmdline);
     if (packMatch) {
-      const parts = packMatch[1].replace(/\/+$/, "").split("/").filter(Boolean);
+      const parts = packMatch[1].split("/").filter(Boolean);
       if (parts.length >= 2) {
         packDir = parts[parts.length - 2];
       } else if (parts.length === 1) {
