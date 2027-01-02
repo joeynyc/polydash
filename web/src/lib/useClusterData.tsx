@@ -783,8 +783,7 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
     // Commit what was held back in one synchronous render, before the browser paints. Focus and
     // pageshow cover a late or missing visibilitychange; whichever fires first does the work.
     const catchUp = () => {
-      if (!viewHeldBackRef.current) return;
-      flushSync(() => tick(true));
+      if (viewHeldBackRef.current) flushSync(() => tick(true));
       // Do not make a returning viewer wait out the reconnect backoff (up to 10 s, more if timers were throttled).
       if (reconnectTimerRef.current !== null) void connect();
     };

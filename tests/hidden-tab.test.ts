@@ -346,10 +346,11 @@ test('HTTP fallback and reconnect run while hidden, and a waiting reconnect star
   fakeDocument.setHidden(false);
   assert.equal(app.view().isStale, true, 'a real outage must still read as stale');
   assert.equal(app.view().lastReceivedAt, receivedBefore);
+  await settle();
   fakeDocument.setHidden(true);
-  await app.step();
 
-  // The server is back, but the reconnect backoff has not elapsed yet.
+  // The server is back, but the reconnect backoff has not elapsed yet. Nothing was held back from
+  // the view either, as right after a slow render, and the reconnect must still start.
   app.server.up = true;
   assert.equal(app.openSockets().length, 0);
   fakeDocument.setHidden(false);
