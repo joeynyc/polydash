@@ -4,6 +4,13 @@ All notable changes to `polydash` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Faster First Load:** Built JS/CSS are served as prebuilt brotli or gzip with immutable caching, and `GET /api/snapshot` is compressed by `Accept-Encoding`.
+- **Views Load on First Visit:** The Overview no longer downloads the code of every other view. A tab from an older build reloads once when a view's file is gone, a dropped connection shows a Retry panel, and missing `/assets/*` files return `404` instead of the app page.
+
 ## [0.1.0] - 2027-01-01
 
 Initial **early-beta community preview** of **`polydash`** (`Copyright (c) 2026 Devocracy srl`, MIT License). Provided **"as is"** without warranty and not yet intended for production use; shared early to gather feedback and community contributions.
