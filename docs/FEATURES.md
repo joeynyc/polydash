@@ -125,6 +125,8 @@ Per-node discovery overrides: `llmPorts`, `extraPorts`, `ignoredPorts` in `confi
 
 All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vendor=...` across navigations) and fed by a live WebSocket stream (opting into incremental history protocol v2 via `?protocol=2` with sequence/streamId validation, in-band `resync`, and HTTP `/api/snapshot` fallback/reconnect) in `web/src/lib/useClusterData.tsx` and `web/src/lib/wsClientState.ts`.
 
+Built JS/CSS are served as prebuilt brotli/gzip with immutable caching (`server/contentEncoding.ts`).
+
 | Surface / Route | What It Provides | Owning Code |
 | :--- | :--- | :--- |
 | `/` (Overview) | Heterogeneous fleet cards, 7-tile clickable KPI strip, interconnect mini-map, alerts, token summary, activity feed, and empty-fleet onboarding | `web/src/pages/OverviewPage.tsx`, `web/src/components/NodeCard.tsx` |
@@ -154,7 +156,7 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | Endpoint | Access | Purpose |
 | :--- | :--- | :--- |
 | `GET /api/health` | Public | Lightweight liveness check and online/total node counts |
-| `GET /api/snapshot` | Read | Full `ClusterSnapshot` (nodes, power meters, topology, alerts, tokens, pricing, activity) |
+| `GET /api/snapshot` | Read | Full `ClusterSnapshot` (nodes, power meters, topology, alerts, tokens, pricing, activity); brotli or gzip by `Accept-Encoding` |
 | `GET /api/nodes/:id/history` | Read | Per-node rolling history (`?range=2h\|24h`) |
 | `GET /api/energy` | Read | Bounded UTC energy consumption, coverage, meter/node/vendor drill-downs, and aligned historical AI economics (`?period=today\|yesterday\|7d\|30d\|month\|custom&from=&to=&vendor=`) |
 | `GET /api/comparisons` | Read | Bounded UTC passive inference performance cohorts, matched engine-version pair suggestions, and capacity/truncation metadata (`?period=today\|7d\|30d\|90d\|custom&from=&to=&vendor=&model=&engine=&minSamples=`; `Cache-Control: no-store`) |
