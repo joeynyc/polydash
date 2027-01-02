@@ -2109,6 +2109,84 @@ test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and 
   }
 });
 
+test('Live WS frames are compressed when the client offers it, decode to /api/snapshot, and inflated client frames stay bounded', async (t) => {
+  if (!(await canLoopbackConnect())) {
+    t.skip('Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live WS compression tests');
+    return;
+  }
+
+  const port = await getFreePort();
+  const child = spawn(process.execPath, ['server/index.ts'], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      BIND_HOST: '127.0.0.1',
+      POLYDASH_DEMO: '1',
+      POLYDASH_TOKEN: '',
+      POLYDASH_READ_TOKEN: '',
+      POLYDASH_AUTH_READ: '',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const clients = [
+    { path: '/ws', compress: true },
+    { path: '/ws?protocol=2', compress: true },
+    { path: '/ws', compress: false },
+    { path: '/ws?protocol=2', compress: false },
+  ].map((c) => ({
+    ...c,
+    ws: null as WebSocket | null,
+    state: createInitialClusterStreamState(),
+    types: [] as string[],
+  }));
+  try {
+    await waitForServer(child, port);
+    await Promise.all(
+      clients.map(
+        (c) =>
+          new Promise<void>((resolve, reject) => {
+            c.ws = new WebSocket(`ws://127.0.0.1:${port}${c.path}`, { perMessageDeflate: c.compress });
+            c.ws.once('open', resolve);
+            c.ws.once('error', reject);
+            c.ws.on('message', (raw) => {
+              const msg = JSON.parse(raw.toString()) as WsMessage;
+              c.types.push(msg.type);
+              c.state = applyWsMessage(c.state, msg, Date.now()).state;
+            });
+          }),
+      ),
+    );
+    for (const c of clients) {
+      assert.equal(c.ws!.extensions, c.compress ? 'permessage-deflate' : '');
+    }
+
+    // Until every client holds a later tick too, and it is the one HTTP serves
+    let http: ClusterSnapshot;
+    do {
+      await Promise.all(clients.map((c) => nextWsMessage(c.ws!)));
+      http = (await (await fetch(`http://127.0.0.1:${port}/api/snapshot`)).json()) as ClusterSnapshot;
+    } while (
+      !clients.every(
+        (c) => c.types.length > 1 && c.state.visibleSnapshot?.generatedAt === http.generatedAt,
+      )
+    );
+    for (const c of clients) {
+      assert.equal(c.types.includes('snapshot_delta'), c.path.includes('protocol=2'));
+      assert.deepStrictEqual(c.state.visibleSnapshot, http);
+    }
+
+    // 1 MiB of zeros is only ~1 KiB on the wire but must still hit the inbound limit
+    const bomber = clients[1].ws!;
+    const closed = new Promise<number>((resolve) => bomber.once('close', resolve));
+    bomber.send('0'.repeat(1024 * 1024));
+    assert.equal(await closed, 1009);
+  } finally {
+    for (const c of clients) c.ws?.terminate();
+    await stopServer(child);
+  }
+});
+
 test('Live WS protocol=2 enforces POLYDASH_AUTH_READ, single-use tickets, and immediate 4001 revocation on logout', async (t) => {
   if (!(await canLoopbackConnect())) {
     t.skip('Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live WS auth tests');

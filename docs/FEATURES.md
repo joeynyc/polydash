@@ -173,7 +173,7 @@ All routes are client-side routed in `web/src/lib/router.tsx` (preserving `?vend
 | `POST /api/auth/session` | Public | Exchange bearer token for an `HttpOnly; SameSite=Strict` `polydash_session` cookie |
 | `POST /api/auth/logout` | Public | Clear session cookie and immediately close cookie-derived WebSocket clients |
 | `POST /api/auth/ws-ticket` | Read | Mint a session-bound, single-use 30-second `/ws?ticket=` upgrade ticket |
-| `WS /ws` | Read | Live snapshot & activity stream (cookie ticket or `Authorization: Bearer`); supports legacy full snapshots (`/ws`) and opt-in versioned incremental history updates (`/ws?protocol=2`: `streamId`/`seq`/`baseSeq` `snapshot_full` + history-only `snapshot_delta` for node/fleet history & daily token buckets, in-band `resync`, and slow-consumer full-snapshot recovery) in `server/wsStream.ts` and `shared/wsDelta.ts` |
+| `WS /ws` | Read | Live snapshot & activity stream (cookie ticket or `Authorization: Bearer`); supports legacy full snapshots (`/ws`) and opt-in versioned incremental history updates (`/ws?protocol=2`: `streamId`/`seq`/`baseSeq` `snapshot_full` + history-only `snapshot_delta` for node/fleet history & daily token buckets, in-band `resync`, and slow-consumer full-snapshot recovery), compressed with `permessage-deflate` when the client offers it, in `server/wsStream.ts` and `shared/wsDelta.ts` |
 
 ### Read-Only Agent & Placement API (`server/routes/agentApi.ts`)
 
