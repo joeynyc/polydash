@@ -29,6 +29,7 @@ import {
 } from '../server/collectors/dgxCollector.ts';
 import {
   MacCollector,
+  parseIostatCpuPct,
   parsePerfLevels,
   type MacExecFn,
 } from '../server/collectors/macCollector.ts';
@@ -37,6 +38,7 @@ import { parsePrometheusText } from '../server/utils/prometheus.ts';
 import {
   MAX_PLAUSIBLE_DECODE_TPS,
   MAX_PLAUSIBLE_PREFILL_TPS,
+  type NodeConfig,
 } from '../shared/types.ts';
 
 test('IPv6 normalization accepts bare and bracketed literals without rewriting ::1 to IPv4 (P2-6)', () => {
@@ -5424,7 +5426,6 @@ test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFl
     '{ sec = 1700000000, usec = 0 }',
     '===PS===',
     '===PCPU===',
-    '===TOPCPU===',
   ].join('\n');
 
   const makeSlowStdout = (port: number, proc: string) =>
@@ -5581,6 +5582,112 @@ test('MacCollector metadata-only updateConfig mid-flight does not wedge slowInFl
       [8081],
       'subsequent slow refresh must update listeningPorts',
     );
+  } finally {
+    collector.dispose();
+  }
+});
+
+test('parseIostatCpuPct reads only a live second row and rejects odd iostat output', () => {
+  const header = '      cpu    load average\n us sy id   1m   5m   15m\n';
+  const boot = ' 23  8 69  6.77 4.82 5.99\n';
+  assert.equal(parseIostatCpuPct(`${header}${boot} 17  6 77  6.77 4.82 5.99\n`), 23);
+  assert.equal(parseIostatCpuPct(`${header}${boot}  0  0 100  0.01 0.02 0.00\n`), 0);
+  assert.equal(parseIostatCpuPct(`${header}${boot} 100  0  0  9,10 8,20 7,30\n`), 100);
+
+  assert.equal(parseIostatCpuPct(''), null);
+  assert.equal(parseIostatCpuPct(header + boot), null, 'the since-boot row is not a live sample');
+  assert.equal(parseIostatCpuPct(`${header}${boot}  0  0  0  6.77 4.82 5.99\n`), null, 'no ticks elapsed is not 100% busy');
+  const diskRow = '   20.66  744 15.01  23  8 69  6.77 4.82 5.99\n';
+  assert.equal(parseIostatCpuPct(header + diskRow + diskRow), null, 'disk columns are never read as CPU');
+});
+
+test('MacCollector without mactop shows a fresh iostat CPU sample, never a stale, foreign or late one', async (t) => {
+  let now = 1_750_000_200_000;
+  t.mock.method(Date, 'now', () => now);
+  const probe = new EngineProbe();
+  t.mock.method(probe, 'probeNodeEngines', async () => []);
+
+  const iostat = (us: number, sy: number) =>
+    `===HOSTCPU===\n      cpu    load average\n us sy id   1m   5m   15m\n 50  5 45  1.20 1.10 1.00\n ${us}  ${sy} ${100 - us - sy}  1.20 1.10 1.00\n`;
+  const background: {
+    resolve: (stdout: string) => void;
+    signal?: AbortSignal;
+  }[] = [];
+  let slowStdout = '';
+  const execFn: MacExecFn = (_script, _timeoutMs, kind, signal) => {
+    if (kind === 'mactop') {
+      return new Promise((resolve) => {
+        background.push({
+          resolve: (stdout) => resolve({ stdout, stderr: '', durationMs: 1000 }),
+          signal,
+        });
+      });
+    }
+    return Promise.resolve({
+      stdout: kind === 'slow' ? slowStdout : '===PCPU===\n120.0\n40.0\n',
+      stderr: '',
+      durationMs: 5,
+    });
+  };
+  const finish = async (stdout: string) => {
+    background[background.length - 1].resolve(stdout);
+    await new Promise((r) => setImmediate(r));
+  };
+  const cfg: NodeConfig = {
+    id: 'mac-1',
+    name: 'Mac 1',
+    platform: 'apple-silicon',
+    host: '192.0.2.31',
+    connection: 'ssh',
+    enabled: true,
+    order: 0,
+  };
+  const collector = new MacCollector(cfg, probe, execFn);
+  const pollCpu = async () => (await collector.poll()).cpu?.utilPct ?? null;
+  try {
+    // No sample and no core count yet: unknown, not a clamped 100%
+    assert.equal(await pollCpu(), null);
+
+    await finish(iostat(17, 6));
+    now += 2500;
+    assert.equal(await pollCpu(), 23);
+
+    // iostat missing or broken: the last sample is kept for 10s, then `ps` takes over
+    slowStdout = '===STATIC===\nCORES|8\n';
+    await finish('===HOSTCPU===\n');
+    now += 7500;
+    assert.equal(await pollCpu(), 23);
+    await finish('===HOSTCPU===\n');
+    now += 1;
+    assert.equal(await pollCpu(), 20, 'stale sample must give way to ps (160% / 8 cores)');
+
+    // mactop installed later wins; once removed, the live iostat sample wins again
+    await finish(JSON.stringify({ soc_metrics: { cpu_power: 5 }, cpu_usage: 61 }));
+    now += 2500;
+    assert.equal(await pollCpu(), 61);
+    await finish(iostat(30, 4));
+    now += 2500;
+    assert.equal(await pollCpu(), 34);
+
+    // Target swap: neither the old host's sample nor its in-flight job may reach the new host
+    const oldJob = background[background.length - 1];
+    slowStdout = '';
+    collector.updateConfig({ ...cfg, host: '192.0.2.32' });
+    assert.equal(oldJob.signal?.aborted, true);
+    oldJob.resolve(iostat(80, 9));
+    await new Promise((r) => setImmediate(r));
+    now += 2500;
+    assert.equal(await pollCpu(), null);
+
+    // dispose() aborts the job; its late result starts and publishes nothing
+    const last = collector.getLastSnapshot();
+    const jobs = background.length;
+    collector.dispose();
+    assert.equal(background[jobs - 1].signal?.aborted, true);
+    await finish(iostat(80, 9));
+    now += 2500;
+    assert.equal(await collector.poll(), last);
+    assert.equal(background.length, jobs);
   } finally {
     collector.dispose();
   }
