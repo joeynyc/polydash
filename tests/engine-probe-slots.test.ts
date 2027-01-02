@@ -6,9 +6,13 @@ import type { EngineSnapshot, ListeningPort, NodeConfig } from '../shared/types.
 
 const REQUEST_MS = 20;
 const HUNG_REQUEST_MS = 1_800;
+const HUNG_SSH_MS = 2_000;
 
 interface FakeTarget {
   port: number;
+  loopbackOnly: boolean;
+  answered?: boolean;
+  claimSsh?: () => boolean;
 }
 
 /** EngineProbe on a fake clock and fake network; hung ports never answer. */
@@ -18,7 +22,8 @@ function makeFleet(t: TestContext) {
   const hung = new Set<string>();
   const sent: string[] = [];
   const open = new Map<string, number>();
-  const peak = { total: 0, perNode: 0 };
+  const peak = { total: 0, perNode: 0, ssh: 0 };
+  let sshProcesses = 0;
 
   const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
   const fetchEndpoint = async (
@@ -38,11 +43,20 @@ function makeFleet(t: TestContext) {
     const onNode = [...open.keys()].filter((k) => k.startsWith(`${node.host}:`)).length;
     peak.perNode = Math.max(peak.perNode, onNode);
     const isHung = hung.has(key);
-    await sleep(isHung ? Math.min(HUNG_REQUEST_MS, remainingMs) : REQUEST_MS);
+    if (!target.loopbackOnly) {
+      await sleep(isHung ? Math.min(HUNG_REQUEST_MS, remainingMs) : REQUEST_MS);
+    }
+    // Like the real one: loopback ports and failed direct requests go over SSH, one process each.
+    if ((target.loopbackOnly || isHung) && target.claimSsh?.()) {
+      peak.ssh = Math.max(peak.ssh, ++sshProcesses);
+      await sleep(isHung ? HUNG_SSH_MS : REQUEST_MS);
+      sshProcesses -= 1;
+    }
     const left = open.get(key)! - 1;
     if (left === 0) open.delete(key);
     else open.set(key, left);
     if (isHung) return none;
+    target.answered = true;
     const json = (body: unknown) => ({
       status: 200,
       contentType: 'application/json',
@@ -72,11 +86,11 @@ function makeFleet(t: TestContext) {
     tags: [],
   });
 
-  const poll = (cfg: NodeConfig, ports: number[]) => {
+  const poll = (cfg: NodeConfig, ports: number[], bind = '0.0.0.0') => {
     const startedAt = Date.now();
     const listening: ListeningPort[] = ports.map((port) => ({
       port,
-      bind: '0.0.0.0',
+      bind,
       process: 'vllm',
       pid: port,
     }));
@@ -128,23 +142,44 @@ test('hung ports on other nodes never delay or degrade a healthy node', async (t
   assert.deepEqual(online(later.engines), [8000, 8001]);
 });
 
-test('time spent waiting for a slot never counts against a working engine', async (t) => {
-  const fleet = makeFleet(t);
-  const hungPorts = range(12, 9000);
-  const hungNodes = range(40, 101).map((n) => fleet.node(n));
-  const healthy = fleet.node(1);
-  for (const n of hungNodes) fleet.poll(n, hungPorts);
-  fleet.poll(healthy, range(12, 8000));
-  await fleet.advance(3_000);
+for (const bind of ['0.0.0.0', '127.0.0.1']) {
+  test(`when a whole fleet hangs at once, engines still queued keep their last state (${bind})`, async (t) => {
+    const fleet = makeFleet(t);
+    const ports = range(12, 9000);
+    const hungNodes = range(40, 101).map((n) => fleet.node(n));
+    const healthy = fleet.node(1);
+    for (let i = 0; i < 4; i++) {
+      for (const n of [...hungNodes, healthy]) fleet.poll(n, ports, bind);
+      await fleet.advance(3_000);
+    }
 
-  // Every other engine hangs at once, holding all slots for longer than one probe deadline.
-  for (const n of hungNodes) for (const p of hungPorts) fleet.hung.add(`${n.host}:${p}`);
-  for (const n of hungNodes) fleet.poll(n, hungPorts);
-  const queued = fleet.poll(healthy, range(12, 8000));
-  await fleet.advance(60_000);
-  assert.ok(queued.tookMs > 6_000, `expected a long queue, took ${queued.tookMs} ms`);
-  assert.deepEqual(online(queued.engines), range(12, 8000));
-});
+    for (const n of hungNodes) for (const p of ports) fleet.hung.add(`${n.host}:${p}`);
+    const hungAt = Date.now();
+    for (const n of hungNodes) fleet.poll(n, ports, bind);
+    const queued = fleet.poll(healthy, ports, bind);
+    await fleet.advance(9_000);
+    assert.ok(queued.engines && queued.tookMs <= 6_000, `poll took ${queued.tookMs} ms`);
+    assert.deepEqual(online(queued.engines), ports, 'queueing is not a failure');
+    const carried = queued.engines.filter((e) => e.observedAt !== undefined);
+    assert.ok(carried.length > 0);
+    for (const e of carried) {
+      assert.ok(e.observedAt! <= hungAt, 'marked with the time it was really read');
+      assert.equal(e.activeRequests, null, 'old live numbers are not repeated as current');
+      assert.equal(e.directHttpReachable, false, 'reachability is not claimed without proof');
+    }
+
+    // Hung engines are found out and the healthy node is read live again.
+    for (let i = 0; i < 12; i++) {
+      for (const n of hungNodes) fleet.poll(n, ports, bind);
+      await fleet.advance(9_000);
+    }
+    const later = fleet.poll(healthy, ports, bind);
+    await fleet.advance(9_000);
+    assert.deepEqual(online(later.engines), ports);
+    assert.ok(later.engines!.every((e) => e.observedAt === undefined));
+    assert.ok(fleet.peak.ssh <= 72, `peak ${fleet.peak.ssh} ssh processes`);
+  });
+}
 
 test('a working port goes ahead of hung ports on its own node', async (t) => {
   const fleet = makeFleet(t);
@@ -153,7 +188,7 @@ test('a working port goes ahead of hung ports on its own node', async (t) => {
   for (const p of range(11, 9000)) fleet.hung.add(`${cfg.host}:${p}`);
   const before = fleet.poll(cfg, ports);
   await fleet.advance(20_000);
-  assert.ok(before.tookMs <= 6_000);
+  assert.ok(before.tookMs <= 8_000);
   assert.ok(
     before.engines!.every((e) => e.port !== 9500 || e.status === 'online'),
     'a new port that got no turn is left out, not reported as unreachable',
@@ -181,13 +216,14 @@ test('with every port on 64 nodes hung, polls and concurrency stay bounded and r
     return results;
   };
   for (let i = 0; i < 10; i++) {
-    for (const r of await round(7_000)) {
-      assert.ok(r.engines && r.tookMs <= 6_000, `poll took ${r.tookMs} ms`);
+    for (const r of await round(9_000)) {
+      assert.ok(r.engines && r.tookMs <= 8_000, `poll took ${r.tookMs} ms`);
       assert.ok(r.engines.every((e) => e.status === 'degraded'));
       if (i === 9) assert.equal(r.engines.length, ports.length, 'hung engines stay listed');
     }
   }
-  assert.ok(fleet.peak.total <= 80, `peak ${fleet.peak.total}`);
+  assert.ok(fleet.peak.total <= 96, `peak ${fleet.peak.total}`);
+  assert.ok(fleet.peak.ssh <= 72, `peak ${fleet.peak.ssh} ssh processes`);
   assert.equal(fleet.peak.perNode, 3);
 
   // One node with more hung ports than fit in a poll still gets back to each of them.
@@ -196,7 +232,7 @@ test('with every port on 64 nodes hung, polls and concurrency stay bounded and r
   let seen: (number | null)[] = [];
   for (let i = 0; i < 3 && seen.length === 0; i++) {
     const r = fleet.poll(cfg, ports);
-    await fleet.advance(7_000);
+    await fleet.advance(9_000);
     seen = online(r.engines);
   }
   assert.deepEqual(seen, [9011]);
