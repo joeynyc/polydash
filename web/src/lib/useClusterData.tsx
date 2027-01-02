@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   getNodeStaleThresholdMs,
   NODE_STALE_MS,
@@ -155,6 +156,8 @@ function isValidAuthStatus(data: unknown): data is AuthStatusResponse {
 }
 
 const HTTP_SNAPSHOT_TIMEOUT_MS = 12_000;
+/** A hidden page still renders this often, so a wrong `document.hidden` can never freeze the view. */
+const HIDDEN_COMMIT_INTERVAL_MS = 60_000;
 
 export interface SignInResult {
   ok: boolean;
@@ -247,6 +250,8 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
     createInitialClusterStreamState(),
   );
   const wsOpenedAtRef = useRef<number>(0);
+  const viewCommittedAtRef = useRef<number>(0);
+  const viewHeldBackRef = useRef<boolean>(false);
   const authStatusRef = useRef<AuthStatusResponse | null>(null);
   const authCheckInFlightRef = useRef<Promise<AuthStatusResponse | null> | null>(null);
   const signInInFlightRef = useRef<boolean>(false);
@@ -259,19 +264,34 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
 
   const commitTransition = useCallback((transition: ClusterStreamTransition) => {
     streamStateRef.current = transition.state;
+    // A hidden page keeps the stream state current but holds back renders; commitView catches up.
+    const hidden = document.hidden;
+    if (hidden) viewHeldBackRef.current = true;
     if (transition.visibleChanged) {
-      setRawSnapshot(transition.state.visibleSnapshot);
+      if (!hidden) setRawSnapshot(transition.state.visibleSnapshot);
       if (transition.accepted) {
         setError(null);
       }
     }
-    if (transition.freshnessAdvanced) {
+    if (transition.freshnessAdvanced && !hidden) {
       setLastReceivedAt(transition.state.lastReceivedAt);
     }
     if (transition.promoteLive) {
       retryAttemptRef.current = 0;
       setConnection('live');
     }
+  }, []);
+
+  /** Renders the latest accepted stream state together with the clock that judges its freshness. */
+  const commitView = useCallback((now: number) => {
+    const { visibleSnapshot, lastReceivedAt } = streamStateRef.current;
+    viewCommittedAtRef.current = now;
+    viewHeldBackRef.current = false;
+    if (visibleSnapshot) {
+      setRawSnapshot(visibleSnapshot);
+      setLastReceivedAt(lastReceivedAt);
+    }
+    setNowTick(now);
   }, []);
 
   const stopRealtime = useCallback(() => {
@@ -706,10 +726,18 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
 
     // Freshness ticker every 2.5s + single-flight HTTP fallback & reconnect if WS is down
     // or accepted snapshot data stops advancing (pings/activity/rejected frames never suppress fallback).
-    const ticker = window.setInterval(() => {
+    const tick = (catchingUp = false) => {
       if (authRequiredRef.current) return;
       const now = Date.now();
-      setNowTick(now);
+      if (
+        catchingUp ||
+        !document.hidden ||
+        now - viewCommittedAtRef.current >= HIDDEN_COMMIT_INTERVAL_MS
+      ) {
+        commitView(now);
+      } else {
+        viewHeldBackRef.current = true;
+      }
       const ws = wsRef.current;
       const streamState = streamStateRef.current;
       const thresholdMs = Math.max(10_000, streamState.pollIntervalMs * 3.5);
@@ -749,9 +777,27 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
         // keep single-flight HTTP fallback active.
         void fetchSnapshotHttp();
       }
-    }, 2500);
+    };
+    const ticker = window.setInterval(() => tick(), 2500);
+
+    // Commit what was held back in one synchronous render, before the browser paints. Focus and
+    // pageshow cover a late or missing visibilitychange; whichever fires first does the work.
+    const catchUp = () => {
+      if (viewHeldBackRef.current) flushSync(() => tick(true));
+      // Do not make a returning viewer wait out the reconnect backoff (up to 10 s, more if timers were throttled).
+      if (reconnectTimerRef.current !== null) void connect();
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) catchUp();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', catchUp);
+    window.addEventListener('pageshow', catchUp);
 
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', catchUp);
+      window.removeEventListener('pageshow', catchUp);
       window.clearInterval(ticker);
       stopRealtime();
     };
@@ -762,6 +808,7 @@ export function ClusterProvider({ children }: { children: React.ReactNode }) {
     authGeneration,
     fetchSnapshotHttp,
     commitTransition,
+    commitView,
     handleUnauthorized,
     stopRealtime,
   ]);

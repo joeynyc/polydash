@@ -9,6 +9,22 @@ import { getGpuVendorLabel, type GpuVendorFilter } from '@/lib/vendorFilter';
 import { NodeCard } from '@/components/NodeCard';
 import { StatusDot } from '@/components/ui/Badges';
 
+/** Owns the one-second clock so a tick re-renders this label, not the whole wall. */
+function KioskClock() {
+  const [clock, setClock] = useState(() => fmtClockTime(Date.now()));
+
+  useEffect(() => {
+    const id = window.setInterval(() => setClock(fmtClockTime(Date.now())), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <span className="mono-num text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+      {clock}
+    </span>
+  );
+}
+
 export function KioskPage() {
   const {
     snapshot,
@@ -21,13 +37,7 @@ export function KioskPage() {
     isNodeStale,
   } = useClusterData();
   const { theme, cycleTheme } = useTheme();
-  const [clock, setClock] = useState(() => fmtClockTime(Date.now()));
   const [wakeLocked, setWakeLocked] = useState(false);
-
-  useEffect(() => {
-    const id = window.setInterval(() => setClock(fmtClockTime(Date.now())), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   // Attempt Screen Wake Lock when supported so wall displays stay awake
   useEffect(() => {
@@ -263,12 +273,7 @@ export function KioskPage() {
             <Palette className="h-3.5 w-3.5" />
             <span className="capitalize">{theme}</span>
           </button>
-          <span
-            className="mono-num text-sm font-semibold"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {clock}
-          </span>
+          <KioskClock />
         </div>
       </header>
 
