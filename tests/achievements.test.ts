@@ -44,7 +44,6 @@ import {
   applyClusterSnapshotDelta,
   diffClusterSnapshot,
   isValidClusterSnapshot,
-  isValidClusterSnapshotDelta,
 } from "../shared/wsDelta.ts";
 import { ConfigStore } from "../server/config.ts";
 import { createDemoCluster } from "../server/demoFixture.ts";
@@ -1711,7 +1710,7 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // --- C. DemoClusterManager + WS v2 achievementsSummary delta add/unchanged/remove & fail-closed validation ---
+  // --- C. DemoClusterManager + WS achievementsSummary delta add/unchanged/remove & fail-closed validation ---
   const { clusterManager: demo } = createDemoCluster({ nowFn: () => BASE_TS });
   const demoSnap1 = demo.getLastSnapshot();
   assert.ok(demoSnap1.achievementsSummary);
@@ -1720,13 +1719,13 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
   const demoRep = demo.getAchievementsReport(BASE_TS);
   assert.equal(demoRep.badges.length, 80);
 
-  // Unchanged achievementsSummary is omitted in WS v2 delta (0 bytes/tick overhead)
+  // Unchanged achievementsSummary is omitted in the WS delta (0 bytes/tick overhead)
   const demoSnapSame: ClusterSnapshot = {
     ...demoSnap1,
     generatedAt: BASE_TS + 2_500,
   };
   const dUnchanged = diffClusterSnapshot(demoSnap1, demoSnapSame);
-  assert.equal("achievementsSummary" in dUnchanged, false);
+  assert.deepEqual(dUnchanged, { s: { generatedAt: BASE_TS + 2_500 } });
   const appliedUnchanged = applyClusterSnapshotDelta(demoSnap1, dUnchanged);
   assert.equal(appliedUnchanged.ok, true);
   assert.deepEqual(
@@ -1734,7 +1733,7 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
     demoSnap1.achievementsSummary,
   );
 
-  // Changed achievementsSummary is emitted & reconstructed identically
+  // Only the changed achievementsSummary fields are emitted & reconstructed identically
   const demoSnapChanged: ClusterSnapshot = {
     ...demoSnap1,
     generatedAt: BASE_TS + 5_000,
@@ -1745,7 +1744,14 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
     },
   };
   const dChanged = diffClusterSnapshot(demoSnap1, demoSnapChanged);
-  assert.deepEqual(dChanged.achievementsSummary, demoSnapChanged.achievementsSummary);
+  assert.deepEqual(dChanged.p, {
+    achievementsSummary: {
+      s: {
+        unlockedCount: demoSnapChanged.achievementsSummary!.unlockedCount,
+        xp: demoSnapChanged.achievementsSummary!.xp,
+      },
+    },
+  });
   const appliedChanged = applyClusterSnapshotDelta(demoSnap1, dChanged);
   assert.equal(appliedChanged.ok, true);
   assert.deepEqual(
@@ -1753,10 +1759,10 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
     demoSnapChanged.achievementsSummary,
   );
 
-  // Removed achievementsSummary emits explicit `null` & removes key on apply
+  // Removed achievementsSummary emits an explicit removal & removes key on apply
   const { achievementsSummary: _removed, ...demoSnapWithout } = demoSnap1;
   const dRemoved = diffClusterSnapshot(demoSnap1, demoSnapWithout);
-  assert.equal(dRemoved.achievementsSummary, null);
+  assert.deepEqual(dRemoved, { x: ["achievementsSummary"] });
   const appliedRemoved = applyClusterSnapshotDelta(demoSnap1, dRemoved);
   assert.equal(appliedRemoved.ok, true);
   assert.equal(
@@ -1771,24 +1777,28 @@ test("EnergyStore.getLifetimeMeasuredKwh non-double-counting, ClusterManager.pol
   };
   assert.equal(isValidClusterSnapshot(malformedFull), false);
   const malformedDelta = {
-    ...dChanged,
-    achievementsSummary: { unlockedCount: 999, totalCount: 80, xp: "bad", maxXp: 100, rank: "Bad" },
+    s: {
+      generatedAt: BASE_TS + 5_000,
+      achievementsSummary: { unlockedCount: 999, totalCount: 80, xp: "bad", maxXp: 100, rank: "Bad" },
+    },
   };
-  assert.equal(isValidClusterSnapshotDelta(malformedDelta), false);
+  assert.equal(applyClusterSnapshotDelta(demoSnap1, malformedDelta).ok, false);
 
   let clientSt = createInitialClusterStreamState();
   clientSt = applyWsMessage(
     clientSt,
-    { type: "snapshot_full", protocol: 2, streamId: "s1", seq: 1, snapshot: demoSnap1 },
+    { type: "snapshot_full", protocol: 3, streamId: "s1", seq: 1, data: demoSnap1 },
     BASE_TS,
   ).state;
   const prevFreshAt = clientSt.lastReceivedAt;
+  assert.equal(prevFreshAt, BASE_TS);
   const badRes = applyWsMessage(
     clientSt,
-    { type: "snapshot_delta", protocol: 2, streamId: "s1", seq: 2, baseSeq: 1, delta: malformedDelta },
+    { type: "snapshot_delta", protocol: 3, streamId: "s1", seq: 2, baseSeq: 1, data: malformedDelta },
     BASE_TS + 5_000,
   );
   assert.equal(badRes.accepted, false);
+  assert.equal(badRes.rejectReason, "apply-error");
   assert.equal(badRes.state.lastReceivedAt, prevFreshAt);
 });
 

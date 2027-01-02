@@ -364,8 +364,8 @@ class MockWsSocket implements WsClientSocket {
   bufferedAmount = 0;
   sent: string[] = [];
 
-  send(data: string, cb?: (err?: Error) => void): void {
-    this.sent.push(data);
+  send(data: Buffer, _options: unknown, cb?: (err?: Error) => void): void {
+    this.sent.push(data.toString());
     cb?.();
   }
 
@@ -1421,7 +1421,7 @@ test("WS protocol v2 incremental deltas preserve PowerMeterSnapshot.healthState 
   const v1 = new MockWsSocket();
   const v2 = new MockWsSocket();
   broadcaster.addClient(v1, 1);
-  broadcaster.addClient(v2, 2);
+  broadcaster.addClient(v2, 3);
 
   let s1 = applyWsMessage(createInitialClusterStreamState(), v1.lastMessage(), frames[0].generatedAt).state;
   let s2 = applyWsMessage(createInitialClusterStreamState(), v2.lastMessage(), frames[0].generatedAt).state;
@@ -1586,7 +1586,7 @@ test("Stage 2 Finding 1 & Polish 1: host/IP and credential-bearing display label
       streamId: "redact-ws-v2",
     });
     const v2Sock = new MockWsSocket();
-    broadcaster.addClient(v2Sock, 2);
+    broadcaster.addClient(v2Sock, 3);
 
     // Trigger 2 offline polls -> outage events for all 4 meters
     const s1 = await mgr.pollAll();

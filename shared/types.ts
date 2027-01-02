@@ -932,67 +932,35 @@ export interface ClusterSnapshot {
   activity: ActivityEvent[];
 }
 
-export const WS_INCREMENTAL_PROTOCOL_VERSION = 2 as const;
+export const WS_INCREMENTAL_PROTOCOL_VERSION = 3 as const;
 
-export type WsProtocolVersion = 1 | typeof WS_INCREMENTAL_PROTOCOL_VERSION;
+/** `2` is retired: the server answers it with full snapshots for tabs left open across an upgrade. */
+export type WsProtocolVersion = 1 | 2 | typeof WS_INCREMENTAL_PROTOCOL_VERSION;
 
-export type SeriesHistoryDelta<T> =
-  | {
-      mode: "replace";
-      points: T[];
-    }
-  | {
-      mode: "patch";
-      /** Number of oldest points evicted from the front of the previous series. */
-      dropFront?: number;
-      /** In-place point corrections addressed by 0-based index AFTER dropFront. */
-      replace?: Array<{ index: number; point: T }>;
-      /** New points appended to the tail after dropFront and replace. */
-      append?: T[];
-    };
+/** One change inside a snapshot: `[value]` replaces it, an object or array patch edits it in place. */
+export type SnapshotPatch = [value: unknown] | ObjectPatch | ArrayPatch;
 
-export type DailyHistoryDelta =
-  | {
-      mode: "unset";
-    }
-  | {
-      mode: "replace";
-      buckets: DailyTokenBucket[];
-    }
-  | {
-      mode: "patch";
-      /** Added or modified UTC day buckets keyed by YYYY-MM-DD `date`. */
-      upsert?: DailyTokenBucket[];
-      /** Evicted or removed UTC calendar dates (`YYYY-MM-DD`). */
-      removeDates?: string[];
-    };
-
-export type FleetSummaryDeltaBody = Omit<FleetSummary, "recentHistory">;
-export type NodeSnapshotDeltaBody = Omit<NodeSnapshot, "recentHistory">;
-export type TokenSummaryDeltaBody = Omit<TokenSummary, "dailyHistory">;
-
-export interface ClusterSnapshotDelta {
-  version: string;
-  generatedAt: number;
-  pollIntervalMs: number;
-  summary: FleetSummaryDeltaBody;
-  nodes: NodeSnapshotDeltaBody[];
-  powerMeters?: PowerMeterSnapshot[];
-  topology: ClusterTopology;
-  alerts: HealthAlert[];
-  tokenTotals: TokenTotalRow[];
-  tokenSummary?: TokenSummaryDeltaBody;
-  pricingState?: LivePricingState;
-  /** Compact cluster achievements summary update (omitted when unchanged; `null` when removed). */
-  achievementsSummary?: AchievementsSummary | null;
-  activity: ActivityEvent[];
-  /** Incremental fleet history update (omitted when summary.recentHistory is unchanged). */
-  fleetHistory?: SeriesHistoryDelta<FleetHistoryPoint>;
-  /** Incremental per-node history updates keyed by node.id (omitted when unchanged). */
-  nodeHistory?: Record<string, SeriesHistoryDelta<HistoryPoint>>;
-  /** Incremental daily token bucket update (omitted when tokenSummary.dailyHistory is unchanged). */
-  dailyHistory?: DailyHistoryDelta;
+export interface ObjectPatch {
+  /** Keys removed from the base object. */
+  x?: string[];
+  /** Keys added or replaced with a whole value. */
+  s?: Record<string, unknown>;
+  /** Existing keys patched in place. */
+  p?: Record<string, SnapshotPatch>;
 }
+
+export interface ArrayPatch {
+  /**
+   * Builds the new array from `[start, count]` runs of the base array and
+   * `[items]` insertions, in order. Omitted when no item moved.
+   */
+  c?: Array<[start: number, count: number] | [items: unknown[]]>;
+  /** Changes to items, keyed by index in the new array. */
+  i?: Record<string, SnapshotPatch>;
+}
+
+/** Recursive patch from one `ClusterSnapshot` to the next. */
+export type ClusterSnapshotDelta = ObjectPatch;
 
 export interface WsSnapshotFullMessage {
   type: "snapshot_full";

@@ -280,8 +280,8 @@ class MockWsSocket implements WsClientSocket {
   bufferedAmount = 0;
   sent: string[] = [];
 
-  send(data: string, cb?: (err?: Error) => void): void {
-    this.sent.push(data);
+  send(data: Buffer, _options: unknown, cb?: (err?: Error) => void): void {
+    this.sent.push(data.toString());
     cb?.();
   }
 
@@ -811,7 +811,7 @@ test("Replayed HTTP/WS frames and StrictMode reconnects never reset sample age; 
   const v1Sock = new MockWsSocket();
   const v2Sock = new MockWsSocket();
   broadcaster.addClient(v1Sock, 1);
-  broadcaster.addClient(v2Sock, 2);
+  broadcaster.addClient(v2Sock, 3);
 
   let client = createInitialClusterStreamState();
   const initRes = applyWsMessage(client, v2Sock.lastMessage(), BASE_TS + 200);

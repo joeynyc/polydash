@@ -11,12 +11,16 @@ import WebSocket from 'ws';
 import {
   WS_INCREMENTAL_PROTOCOL_VERSION,
   type ActivityEvent,
+  type ArrayPatch,
   type ClusterSnapshot,
+  type ClusterSnapshotDelta,
   type DailyTokenBucket,
   type EngineSnapshot,
   type FleetHistoryPoint,
   type HistoryPoint,
   type NodeSnapshot,
+  type ObjectPatch,
+  type SnapshotPatch,
   type TokenSummary,
   type WsMessage,
   type WsSnapshotDeltaMessage,
@@ -24,14 +28,10 @@ import {
 } from '../shared/types.ts';
 import {
   applyClusterSnapshotDelta,
-  applyDailyHistoryDelta,
-  applySeriesHistoryDelta,
   createWsResyncRequestMessage,
   createWsSnapshotDeltaMessage,
   createWsSnapshotFullMessage,
   diffClusterSnapshot,
-  diffDailyHistory,
-  diffSeriesHistory,
   isWsResyncRequestMessage,
   isWsSnapshotDeltaMessage,
   isWsSnapshotFullMessage,
@@ -47,6 +47,7 @@ import {
   type WsClientSocket,
 } from '../server/wsStream.ts';
 import {
+  WS_FIRST_SNAPSHOT_TIMEOUT_MS,
   applyHttpSnapshot,
   applyWsActivityEvent,
   applyWsMessage,
@@ -54,6 +55,7 @@ import {
   applyWsSnapshotFull,
   buildClusterWsUrl,
   createInitialClusterStreamState,
+  isWsSnapshotStalled,
   resetWsConnectionState,
 } from '../web/src/lib/wsClientState.ts';
 import {
@@ -82,13 +84,13 @@ class MockWsSocket implements WsClientSocket {
   pendingCallbacks: Array<(err?: Error) => void> = [];
   deferCallbacks = false;
 
-  send(data: string, cb?: (err?: Error) => void): void {
+  send(data: Buffer, _options: unknown, cb?: (err?: Error) => void): void {
     if (this.throwOnSend) {
       const err = this.throwOnSend;
       this.throwOnSend = null;
       throw err;
     }
-    this.sent.push(data);
+    this.sent.push(data.toString());
     if (!cb) return;
     if (this.nextSendError) {
       const err = this.nextSendError;
@@ -672,28 +674,29 @@ async function openWsExpectRejected(
 // 1. Protocol Version Parsing, URL Builder & Wire Envelope Validation
 // ---------------------------------------------------------------------------
 
-test('WS protocol v2 opt-in URL builder, parser, and envelope validators', () => {
+test('WS protocol v3 opt-in URL builder, parser, and envelope validators', () => {
   assert.equal(parseWsProtocolVersion('/ws'), 1);
   assert.equal(parseWsProtocolVersion('/ws?ticket=tok123'), 1);
   assert.equal(parseWsProtocolVersion('/ws?protocol=1'), 1);
-  assert.equal(parseWsProtocolVersion('/ws?protocol=3'), 1);
-  assert.equal(parseWsProtocolVersion('/ws?protocol=2'), WS_INCREMENTAL_PROTOCOL_VERSION);
-  assert.equal(parseWsProtocolVersion('/ws?ticket=tok123&protocol=2'), 2);
-  assert.equal(parseWsProtocolVersion('/ws?protocol=2#frag'), 2);
-  assert.equal(parseWsProtocolVersion('protocol=2&ticket=abc'), 2);
+  assert.equal(parseWsProtocolVersion('/ws?protocol=2'), 2);
+  assert.equal(parseWsProtocolVersion('/ws?protocol=4'), 1);
+  assert.equal(parseWsProtocolVersion('/ws?protocol=3'), WS_INCREMENTAL_PROTOCOL_VERSION);
+  assert.equal(parseWsProtocolVersion('/ws?ticket=tok123&protocol=3'), 3);
+  assert.equal(parseWsProtocolVersion('/ws?protocol=3#frag'), 3);
+  assert.equal(parseWsProtocolVersion('protocol=3&ticket=abc'), 3);
   assert.equal(parseWsProtocolVersion(''), 1);
   assert.equal(parseWsProtocolVersion(undefined), 1);
 
   assert.equal(
     buildClusterWsUrl({ protocol: 'http:', host: '127.0.0.1:5555' }),
-    'ws://127.0.0.1:5555/ws?protocol=2',
+    'ws://127.0.0.1:5555/ws?protocol=3',
   );
   assert.equal(
     buildClusterWsUrl(
       { protocol: 'https:', host: 'dash.example.test' },
       { ticket: 't+1/2=3' },
     ),
-    'wss://dash.example.test/ws?protocol=2&ticket=t%2B1%2F2%3D3',
+    'wss://dash.example.test/ws?protocol=3&ticket=t%2B1%2F2%3D3',
   );
   assert.equal(
     buildClusterWsUrl(
@@ -741,41 +744,11 @@ test('WS protocol v2 opt-in URL builder, parser, and envelope validators', () =>
   assert.equal(isWsResyncRequestMessage({ type: 'resync', lastSeq: -1 }), false);
   assert.equal(isWsResyncRequestMessage({ type: 'resync', protocol: 1 }), false);
 
-  // Forbidden keys and mismatched nodeHistory fail closed
-  const badNodeHistoryDelta = {
-    ...deltaPayload,
-    nodeHistory: { 'non-existent-node': { mode: 'replace' as const, points: [] } },
-  };
-  const badRes = applyClusterSnapshotDelta(snap, badNodeHistoryDelta);
-  assert.equal(badRes.ok, false);
-
-  const protoPoisonDelta = {
-    ...deltaPayload,
-    nodes: [{ ...deltaPayload.nodes[0], id: '__proto__' }],
-  };
-  assert.equal(applyClusterSnapshotDelta(snap, protoPoisonDelta).ok, false);
-
-  // Direct diff/apply helper invariants (unchanged -> null, replace/patch roundtrip, bounds rejection)
-  const p1 = makeHistoryPoint(BASE_TS);
-  const p2 = makeHistoryPoint(BASE_TS + 2500, { gpuUtilPct: 80 });
-  const p2Corrected = makeHistoryPoint(BASE_TS + 2500, { gpuUtilPct: 42 });
-  assert.equal(diffSeriesHistory([p1, p2], [p1, p2]), null);
-  const corrPatch = diffSeriesHistory([p1, p2], [p1, p2Corrected]);
-  assert.ok(corrPatch && corrPatch.mode === 'patch' && corrPatch.replace?.length === 1);
-  const corrApplied = applySeriesHistoryDelta([p1, p2], corrPatch!);
-  assert.equal(corrApplied.ok, true);
-  if (corrApplied.ok) assert.deepStrictEqual(corrApplied.points, [p1, p2Corrected]);
-  assert.equal(applySeriesHistoryDelta([p1], { mode: 'patch', dropFront: 5 }).ok, false);
-
-  const b1 = makeDailyBucket('2026-07-14');
-  const b2 = makeDailyBucket('2026-07-15');
-  assert.equal(diffDailyHistory([b1, b2], [b1, b2]), null);
-  const dPatch = diffDailyHistory([b1, b2], [b2, makeDailyBucket('2026-07-16')]);
-  assert.ok(dPatch && dPatch.mode === 'patch');
-  const dApplied = applyDailyHistoryDelta([b1, b2], dPatch!);
-  assert.equal(dApplied.ok, true);
-  if (dApplied.ok) assert.deepStrictEqual(dApplied.buckets, [b2, makeDailyBucket('2026-07-16')]);
-  assert.equal(applyDailyHistoryDelta([b2], { mode: 'patch', removeDates: ['2026-07-01'] }).ok, false);
+  // An empty patch reproduces the base
+  assert.deepStrictEqual(deltaPayload, {});
+  const unchanged = applyClusterSnapshotDelta(snap, deltaPayload);
+  assert.ok(unchanged.ok);
+  assert.deepStrictEqual(unchanged.snapshot, snap);
 });
 
 // ---------------------------------------------------------------------------
@@ -1018,7 +991,7 @@ test('Fixed-clock replay parity: full vs incremental deep-equal across all histo
   const incSock = new MockWsSocket();
 
   assert.equal(broadcaster.addClient(legacySock, 1), true);
-  assert.equal(broadcaster.addClient(incSock, 2), true);
+  assert.equal(broadcaster.addClient(incSock, 3), true);
 
   let legacyState = createInitialClusterStreamState();
   let incState = createInitialClusterStreamState();
@@ -1044,34 +1017,29 @@ test('Fixed-clock replay parity: full vs incremental deep-equal across all histo
     assert.equal(rawV1.type, 'snapshot');
     assert.equal(rawV2.type, 'snapshot_delta');
 
-    // Verify wire efficiency on late-token correction tick (Tick 3): only 1 daily bucket sent out of 90!
+    const dailyPatch = (rawV2.data.p?.tokenSummary as ObjectPatch | undefined)?.p
+      ?.dailyHistory as ArrayPatch | undefined;
+    const nodesPatch = rawV2.data.p?.nodes as ArrayPatch | undefined;
+    // Late-token correction (Tick 3): only 1 daily bucket out of 90 is touched
     if (i === 3) {
-      assert.equal(rawV2.data.dailyHistory?.mode, 'patch');
-      if (rawV2.data.dailyHistory?.mode === 'patch') {
-        assert.equal(rawV2.data.dailyHistory.upsert?.length, 1);
-        assert.equal(rawV2.data.dailyHistory.removeDates, undefined);
-      }
-      assert.equal(rawV2.data.nodeHistory?.['spark-1']?.mode, 'patch');
+      assert.deepStrictEqual(Object.keys(dailyPatch?.i ?? {}), ['86']);
+      assert.equal(dailyPatch?.c, undefined);
     }
-    // Verify UTC rollover tick (Tick 4): 1 upserted new date + 1 removed evicted date
+    // UTC rollover (Tick 4): evict the oldest date, append the new one
     if (i === 4) {
-      assert.equal(rawV2.data.dailyHistory?.mode, 'patch');
-      if (rawV2.data.dailyHistory?.mode === 'patch') {
-        assert.deepStrictEqual(rawV2.data.dailyHistory.upsert?.map((b) => b.date), ['2026-07-16']);
-        assert.equal(rawV2.data.dailyHistory.removeDates?.length, 1);
-      }
+      assert.deepStrictEqual(dailyPatch?.c, [[1, 89], [[daily90[89]]]]);
+      assert.equal(dailyPatch?.i, undefined);
     }
-    // Verify new node & identity swap on Tick 5
+    // Reorder + new node (Tick 5): known nodes are moved, only the new one is sent whole
     if (i === 5) {
-      assert.equal(rawV2.data.nodeHistory?.['spark-2']?.mode, 'replace');
-      assert.equal(rawV2.data.nodeHistory?.['studio-1']?.mode, 'replace');
-      if (rawV2.data.nodeHistory?.['studio-1']?.mode === 'replace') {
-        assert.deepStrictEqual(rawV2.data.nodeHistory['studio-1'].points, []);
-      }
+      assert.deepStrictEqual(nodesPatch?.c, [[2, 1], [[ticks[5].nodes[1]]], [0, 2]]);
     }
-    // Verify dailyHistory unset on Tick 8
+    // dailyHistory unset (Tick 8)
     if (i === 8) {
-      assert.deepStrictEqual(rawV2.data.dailyHistory, { mode: 'unset' });
+      assert.deepStrictEqual(
+        (rawV2.data.p?.tokenSummary as ObjectPatch).x,
+        ['dailyHistory'],
+      );
     }
 
     const r1 = applyWsMessage(legacyState, rawV1, ticks[i].generatedAt);
@@ -1220,7 +1188,7 @@ test('Real TokenStore + HistoryStore late cache reclassification & UTC rollover 
     const v1 = new MockWsSocket();
     const v2 = new MockWsSocket();
     broadcaster.addClient(v1, 1);
-    broadcaster.addClient(v2, 2);
+    broadcaster.addClient(v2, 3);
 
     let s1 = applyWsMessage(createInitialClusterStreamState(), v1.lastMessage(), snap0.generatedAt).state;
     let s2 = applyWsMessage(createInitialClusterStreamState(), v2.lastMessage(), snap0.generatedAt).state;
@@ -1321,7 +1289,7 @@ test('Mid-tick join + HTTP refresh ahead of WS preserves exact history without a
 
   // Now client connects WS v2 mid-tick: server MUST send canonical snap1 (seq=1), NOT snapMid
   const ws = new MockWsSocket();
-  assert.equal(broadcaster.addClient(ws, 2), true);
+  assert.equal(broadcaster.addClient(ws, 3), true);
   const initialFrame = ws.lastMessage() as WsSnapshotFullMessage;
   assert.equal(initialFrame.type, 'snapshot_full');
   assert.equal(initialFrame.seq, 1);
@@ -1510,7 +1478,7 @@ test('Fault injection: duplicates, gaps, out-of-order, streamId restart, corrupt
   assert.equal(rGap1.promoteLive, false);
   assert.deepStrictEqual(rGap1.resyncMessage, {
     type: 'resync',
-    protocol: 2,
+    protocol: 3,
     streamId: 'stream-A',
     lastSeq: 2,
     reason: 'gap',
@@ -1537,12 +1505,12 @@ test('Fault injection: duplicates, gaps, out-of-order, streamId restart, corrupt
   assert.equal(rSameSeqRecovery.state.lastReceivedAt, seq2Freshness);
   st = rSameSeqRecovery.state;
 
-  // 7. Corrupt / unapplicable delta (dropFront exceeds history length) -> apply-error + resync, freshness unchanged
+  // 7. Corrupt / unapplicable delta (run exceeds history length) -> apply-error + resync, freshness unchanged
   const corruptDelta: WsSnapshotDeltaMessage = {
     ...delta23,
     data: {
       ...delta23.data,
-      fleetHistory: { mode: 'patch', dropFront: 999 },
+      p: { summary: { p: { recentHistory: { c: [[0, 999]] } } } },
     },
   };
   const rCorrupt = applyWsSnapshotDelta(st, corruptDelta, BASE_TS + 5100);
@@ -1579,7 +1547,7 @@ test('Fault injection: duplicates, gaps, out-of-order, streamId restart, corrupt
   assert.deepStrictEqual(st.visibleSnapshot, s3);
 
   // 9. Malformed/unknown WS frames never advance freshness
-  for (const bad of [null, 42, [], { type: 'unknown' }, { type: 'snapshot_delta', protocol: 2 }]) {
+  for (const bad of [null, 42, [], { type: 'unknown' }, { type: 'snapshot_delta', protocol: 3 }]) {
     const res = applyWsMessage(st, bad, BASE_TS + 9999);
     assert.equal(res.accepted, false);
     assert.equal(res.freshnessAdvanced, false);
@@ -1653,7 +1621,7 @@ test('Valid constructor/prototype/toString node IDs round-trip over JSON deltas 
   const v1Sock = new MockWsSocket();
   const v2Sock = new MockWsSocket();
   assert.equal(broadcaster.addClient(v1Sock, 1), true);
-  assert.equal(broadcaster.addClient(v2Sock, 2), true);
+  assert.equal(broadcaster.addClient(v2Sock, 3), true);
 
   let s1 = applyWsMessage(createInitialClusterStreamState(), v1Sock.lastMessage(), t1).state;
   let s2 = applyWsMessage(createInitialClusterStreamState(), v2Sock.lastMessage(), t1).state;
@@ -1681,7 +1649,7 @@ test('Valid constructor/prototype/toString node IDs round-trip over JSON deltas 
     createWsSnapshotDeltaMessage('proto-key-stream', 4, 3, diffClusterSnapshot(snap3, snap3)),
   );
   const protoInjected = JSON.parse(
-    validDeltaJson.replace('"data":{', '"data":{"nodeHistory":{"__proto__":{"mode":"replace","points":[]}},'),
+    validDeltaJson.replace('"data":{', '"data":{"s":{"__proto__":{"polluted":true}}'),
   );
   const beforePolluted = ({} as Record<string, unknown>).polluted;
   const rProto = applyWsMessage(s2, protoInjected, t3 + 2500);
@@ -1767,94 +1735,75 @@ test('Malformed HistoryPoint, FleetHistoryPoint, and DailyTokenBucket frames fai
     createWsSnapshotFullMessage('schema-stream', 1, s1),
     BASE_TS + 100,
   ).state;
-  const cleanDelta = diffClusterSnapshot(s1, s2);
+  const delta = (data: unknown) =>
+    createWsSnapshotDeltaMessage('schema-stream', 2, 1, data as ClusterSnapshotDelta);
+  const nodeHistory = (patch: SnapshotPatch) =>
+    delta({ p: { nodes: { i: { 0: { p: { recentHistory: patch } } } } } });
+  const daily = (patch: SnapshotPatch) =>
+    delta({ p: { tokenSummary: { p: { dailyHistory: patch } } } });
 
   const malformedCases: Array<{ name: string; msg: unknown }> = [
     {
       name: 'HistoryPoint string gpuUtilPct replacement ({ ts: 1234, gpuUtilPct: "abc" })',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        nodeHistory: {
-          'spark-1': {
-            mode: 'patch',
-            replace: [{ index: 0, point: { ts: 1234, gpuUtilPct: 'abc' } as unknown as HistoryPoint }],
-          },
-        },
-      }),
+      msg: nodeHistory({ i: { 0: [{ ts: 1234, gpuUtilPct: 'abc' }] } }),
     },
     {
       name: 'HistoryPoint append missing required nullable numeric fields',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        nodeHistory: {
-          'spark-1': {
-            mode: 'patch',
-            append: [{ ts: BASE_TS + 2500 } as unknown as HistoryPoint],
-          },
-        },
-      }),
+      msg: nodeHistory({ c: [[0, 1], [[{ ts: BASE_TS + 2500 }]]] }),
     },
     {
       name: 'FleetHistoryPoint with negative decodeTps',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        fleetHistory: {
-          mode: 'patch',
-          append: [makeFleetPoint(BASE_TS + 2500, { decodeTps: -5 })],
+      msg: delta({
+        p: {
+          summary: {
+            p: {
+              recentHistory: {
+                c: [[0, 1], [[makeFleetPoint(BASE_TS + 2500, { decodeTps: -5 })]]],
+              },
+            },
+          },
         },
       }),
     },
     {
       name: 'DailyTokenBucket with date: "bogus" and models: {}',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        dailyHistory: {
-          mode: 'patch',
-          upsert: [
-            {
-              ...makeDailyBucket('2026-07-15'),
-              date: 'bogus',
-              models: {} as unknown as DailyTokenBucket['models'],
-            },
-          ],
-        },
-      }),
+      msg: daily({ i: { 0: { s: { date: 'bogus', models: {} } } } }),
     },
     {
       name: 'DailyTokenBucket with impossible calendar date 2026-02-30',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        dailyHistory: {
-          mode: 'patch',
-          upsert: [makeDailyBucket('2026-02-30')],
-        },
-      }),
+      msg: daily({ i: { 0: { s: { date: '2026-02-30' } } } }),
     },
     {
-      name: 'DailyTokenBucket with invalid models[] item and invalid overflow',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        dailyHistory: {
-          mode: 'patch',
-          upsert: [
-            {
-              ...makeDailyBucket('2026-07-15'),
-              models: [{ model: '', promptTokens: -1 } as unknown as NonNullable<DailyTokenBucket['models']>[number]],
-            },
-          ],
-        },
-      }),
+      name: 'DailyTokenBucket with invalid models[] item',
+      msg: daily({ i: { 0: { s: { models: [{ model: '', promptTokens: -1 }] } } } }),
     },
+    { name: 'unknown root patch key', msg: delta({ s: { generatedAt: BASE_TS + 2500 }, zz: 1 }) },
+    { name: 'protocol 2 delta body', msg: delta({ ...s2, fleetHistory: { mode: 'patch' } }) },
+    { name: 'unknown object patch key', msg: delta({ p: { summary: { c: [[0, 1]] } } }) },
+    { name: 'unknown array patch key', msg: delta({ p: { nodes: { s: { 0: {} } } } }) },
+    { name: 'patch for a missing key', msg: delta({ p: { nope: { s: { a: 1 } } } }) },
+    { name: 'patch for an inherited key', msg: delta({ p: { toString: { s: { a: 1 } } } }) },
+    { name: 'removal of a missing key', msg: delta({ x: ['nope'] }) },
+    { name: 'removal of a required key', msg: delta({ x: ['nodes'] }) },
+    { name: 'removed keys not an array', msg: delta({ x: 'nodes' }) },
+    { name: 'object patch on a number', msg: delta({ p: { generatedAt: { s: { a: 1 } } } }) },
+    { name: 'type change of a required field', msg: delta({ s: { nodes: {} } }) },
+    { name: 'section that is an array', msg: delta({ s: [1] }) },
+    { name: 'scalar where a patch is expected', msg: delta({ p: { summary: 7 } }) },
+    { name: 'empty replacement', msg: delta({ p: { summary: [] } }) },
+    { name: 'array index past the end', msg: nodeHistory({ i: { 1: { s: { ts: 1 } } } }) },
+    { name: 'negative array index', msg: nodeHistory({ i: { '-1': { s: { ts: 1 } } } }) },
+    { name: 'non-canonical array index', msg: nodeHistory({ i: { '00': { s: { ts: 1 } } } }) },
+    { name: 'array run past the end', msg: nodeHistory({ c: [[0, 2]] }) },
+    { name: 'array run with a negative start', msg: nodeHistory({ c: [[-1, 1]] }) },
+    { name: 'base item copied twice', msg: nodeHistory({ c: [[0, 1], [0, 1]] }) },
+    { name: 'malformed array run', msg: nodeHistory({ c: [[0, 1, 2]] } as unknown as SnapshotPatch) },
+    { name: 'duplicate node id', msg: delta({ p: { nodes: { c: [[0, 1], [[s1.nodes[0]]]] } } }) },
     {
-      name: 'DailyHistory removeDates with invalid non-date key',
-      msg: createWsSnapshotDeltaMessage('schema-stream', 2, 1, {
-        ...cleanDelta,
-        dailyHistory: {
-          mode: 'patch',
-          removeDates: ['bogus'],
-        },
-      }),
+      name: '__proto__ in a nested section',
+      msg: delta({ p: { summary: JSON.parse('{"s":{"__proto__":{"polluted":true}}}') } }),
     },
+    { name: '__proto__ node id', msg: delta({ p: { nodes: { i: { 0: { s: { id: '__proto__' } } } } } }) },
     {
       name: 'snapshot_full with malformed HistoryPoint',
       msg: createWsSnapshotFullMessage('schema-stream', 2, {
@@ -1894,6 +1843,219 @@ test('Malformed HistoryPoint, FleetHistoryPoint, and DailyTokenBucket frames fai
     assert.equal(res.state.wsStream?.seq, 1, `${tc.name}: wsStream.seq must remain unchanged`);
     assert.deepStrictEqual(res.state.visibleSnapshot, s1, `${tc.name}: visibleSnapshot must remain unchanged`);
   }
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+  // The same base still accepts a well-formed delta
+  assert.equal(applyWsMessage(base, delta(diffClusterSnapshot(s1, s2)), BASE_TS + 4000).accepted, true);
+});
+
+test('Patch matches the JSON round trip of the next snapshot and keeps unchanged subtrees', () => {
+  const nodes = ['a', 'b', 'c'].map((id) =>
+    makeNode(id, 'dgx-spark', BASE_TS, [makeHistoryPoint(BASE_TS), makeHistoryPoint(BASE_TS + 2500)]),
+  );
+  const prev = makeSnapshot(BASE_TS, nodes, [makeFleetPoint(BASE_TS)], [makeDailyBucket('2026-07-15')]);
+  const next = structuredClone(prev);
+  next.generatedAt += 2500;
+  next.nodes = [next.nodes[2], next.nodes[0]]; // b removed, c moved ahead of a
+  next.nodes[1].status = 'offline';
+  next.nodes[1].recentHistory.shift();
+  // Values JSON changes or drops, and an own `__proto__` key, must still converge
+  const loose = next.nodes[1] as unknown as Record<string, unknown>;
+  loose.error = undefined;
+  loose.pollLatencyMs = Number.NaN;
+  loose.odd = JSON.parse('{"__proto__":{"v":1}}');
+
+  const base = JSON.parse(JSON.stringify(prev)) as ClusterSnapshot;
+  const frozen = structuredClone(base);
+  let current = base;
+  const send = (from: ClusterSnapshot, to: ClusterSnapshot): ClusterSnapshot => {
+    const applied = applyClusterSnapshotDelta(
+      current,
+      JSON.parse(JSON.stringify(diffClusterSnapshot(from, to))),
+    );
+    assert.ok(applied.ok);
+    assert.deepStrictEqual(applied.snapshot, JSON.parse(JSON.stringify(to)));
+    return applied.snapshot;
+  };
+  current = send(prev, next);
+  assert.deepStrictEqual(base, frozen, 'base must not be mutated');
+  assert.equal(current.nodes[0], base.nodes[2], 'a moved but unchanged node keeps its identity');
+  assert.equal(current.nodes[1].engines, base.nodes[0].engines);
+  assert.equal(current.nodes[1].recentHistory[0], base.nodes[0].recentHistory[1]);
+  assert.equal(current.topology, base.topology);
+  assert.equal(current.tokenSummary, base.tokenSummary);
+
+  const again = structuredClone(next);
+  (again.nodes[1] as unknown as Record<string, unknown>).odd = JSON.parse('{"__proto__":{"v":2}}');
+  current = send(next, again);
+  send(again, prev);
+});
+
+test('Seeded random snapshots: every delta passes the self-check, and later changes to a published snapshot do no harm', () => {
+  let seed = 20270101;
+  const int = (max: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 2 ** 32) * max);
+  };
+  const keys = ['a', 'b', 'id', 'key', 'ts', 'x', 's', 'p', 'c', 'i', '0', '', 'constructor', '__proto__'];
+  const randomValue = (depth: number): unknown => {
+    switch (int(depth > 0 ? 10 : 6)) {
+      case 0: return null;
+      case 1: return undefined;
+      case 2: return [Number.NaN, Infinity, -0, 0][int(4)];
+      case 3: return int(5);
+      case 4: return ['', 'a', 'é'][int(3)];
+      case 5: return int(2) === 0;
+      case 6:
+      case 7: return Array.from({ length: int(6) }, () => randomValue(depth - 1));
+      default: {
+        const out = {};
+        for (let n = int(5); n > 0; n--) {
+          Object.defineProperty(out, keys[int(keys.length)], {
+            value: randomValue(depth - 1), enumerable: true, writable: true, configurable: true,
+          });
+        }
+        return out;
+      }
+    }
+  };
+  // Edits a random place below `value`: replace, remove, insert, duplicate or reorder
+  const mutate = (value: unknown): void => {
+    if (value === null || typeof value !== 'object') return;
+    const names = Object.keys(value);
+    if (names.length > 0 && int(3) > 0) {
+      const child = Object.getOwnPropertyDescriptor(value, names[int(names.length)])!.value;
+      if (child !== null && typeof child === 'object') return mutate(child);
+    }
+    if (Array.isArray(value)) {
+      const at = int(value.length + 1);
+      switch (int(5)) {
+        case 0: value.splice(at, 1); break;
+        case 1: value.splice(at, 0, randomValue(2)); break;
+        case 2: value.reverse(); break;
+        case 3: if (value.length > 0) value.push(structuredClone(value[int(value.length)])); break;
+        default: value.shift();
+      }
+    } else {
+      Object.defineProperty(value, keys[int(keys.length)], {
+        value: randomValue(3), enumerable: true, writable: true, configurable: true,
+      });
+    }
+  };
+  const freeze = (value: unknown): void => {
+    if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+    Object.freeze(value);
+    Object.values(value).forEach(freeze);
+  };
+
+  // Random data sits next to the validated fields, so every snapshot stays valid
+  let ids = ['n0', 'n1', 'n2', 'n3'];
+  const extra: Record<string, { v: unknown }> = {};
+  for (const slot of [...ids, 'root']) extra[slot] = { v: randomValue(4) };
+  const build = (tick: number): ClusterSnapshot => {
+    const ts = BASE_TS + tick * 2500;
+    const nodes = ids.map((id) => ({
+      ...makeNode(id, 'dgx-spark', ts, [makeHistoryPoint(ts), makeHistoryPoint(ts + 2500)]),
+      extra: structuredClone(extra[id]),
+    }));
+    return { ...makeSnapshot(ts, nodes, [makeFleetPoint(ts)]), root: structuredClone(extra.root) } as ClusterSnapshot;
+  };
+
+  let published: ClusterSnapshot = build(0);
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => published });
+  const ws = new MockWsSocket();
+  broadcaster.addClient(ws, 3);
+  let client = applyWsMessage(createInitialClusterStreamState(), ws.lastMessage(), BASE_TS).state;
+
+  for (let tick = 1; tick <= 500; tick++) {
+    // Wreck the snapshot the next delta is based on: nothing may read it any more
+    published.nodes.length = 0;
+    published.topology = null as never;
+    mutate((published as ClusterSnapshot & { root: unknown }).root);
+
+    for (let n = int(4); n > 0; n--) {
+      const slot = ['n0', 'n1', 'n2', 'n3', 'root'][int(5)];
+      if (int(4) === 0) ids = ids.length < 4 ? ['n3', 'n0', 'n2', 'n1'] : ids.slice(int(4)).reverse();
+      else mutate(extra[slot]);
+      // Duplicated items add up, so start over when a value gets large
+      if ((JSON.stringify(extra[slot])?.length ?? 0) > 4000) extra[slot] = { v: randomValue(4) };
+    }
+    published = build(tick);
+    const expected = JSON.parse(JSON.stringify(published));
+    freeze(client.wsStream); // the client must build new state, never edit what the UI holds
+
+    const stats = broadcaster.broadcastSnapshot(published);
+    assert.equal(stats.deltaSent, 1, `tick ${tick}: the delta must pass its own check`);
+    const res = applyWsMessage(client, ws.lastMessage(), BASE_TS + tick);
+    assert.equal(res.accepted, true, `tick ${tick}: ${res.rejectReason}`);
+    client = res.state;
+    assert.deepStrictEqual(client.visibleSnapshot, expected, `tick ${tick}`);
+  }
+
+  // A client joining after the published snapshot was changed still shares the same base
+  published.nodes.length = 0;
+  const late = new MockWsSocket();
+  broadcaster.addClient(late, 3);
+  const joined = applyWsMessage(createInitialClusterStreamState(), late.lastMessage(), BASE_TS).state;
+  assert.deepStrictEqual(joined.visibleSnapshot, client.visibleSnapshot);
+});
+
+test('A delta that would not reproduce the snapshot is never sent: clients get a full frame and deltas resume', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const at = (i: number, extra: object = {}): ClusterSnapshot =>
+    ({
+      ...makeSnapshot(
+        BASE_TS + i * 2500,
+        [makeNode('spark-1', 'dgx-spark', BASE_TS, [makeHistoryPoint(BASE_TS)])],
+        [makeFleetPoint(BASE_TS)],
+      ),
+      ...extra,
+    }) as ClusterSnapshot;
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => at(0) });
+  const ws = new MockWsSocket();
+  broadcaster.addClient(ws, 3);
+  // toJSON makes the wire value differ from the in-memory one, which the check must notice
+  const odd = at(1, { odd: new Date(BASE_TS) });
+  const types = [odd, at(2), at(3)].map((snap) => {
+    broadcaster.broadcastSnapshot(snap);
+    return (ws.lastMessage() as WsMessage).type;
+  });
+  assert.deepEqual(types, ['snapshot_full', 'snapshot_delta', 'snapshot_delta']);
+  assert.equal(warn.mock.callCount(), 1);
+  let client = createInitialClusterStreamState();
+  for (const raw of ws.sent) client = applyWsMessage(client, JSON.parse(raw), BASE_TS).state;
+  assert.deepStrictEqual(client.visibleSnapshot, at(3));
+});
+
+test('Clients survive a server upgrade or rollback: retired protocol=2 gets full frames, and v3 state accepts them', () => {
+  const s1 = makeSnapshot(BASE_TS, [makeNode('spark-1', 'dgx-spark', BASE_TS, [makeHistoryPoint(BASE_TS)])], [makeFleetPoint(BASE_TS)]);
+  const s2 = { ...s1, generatedAt: BASE_TS + 2500 };
+  const s3 = { ...s1, generatedAt: BASE_TS + 5000 };
+
+  // An open protocol=2 tab reconnecting to this server
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({ getFallbackSnapshot: () => s1 });
+  const oldTab = new MockWsSocket();
+  broadcaster.addClient(oldTab, parseWsProtocolVersion('/ws?protocol=2'));
+  // Every other tick is enough to stay inside that tab's stall limit
+  const sent = [s2, s2, s2, s2].map((s) => broadcaster.broadcastSnapshot(s).legacySent);
+  assert.equal(sent.join(''), '1010');
+  assert.deepStrictEqual(
+    oldTab.sent.map((raw) => JSON.parse(raw)),
+    [s1, s2, s2].map((data) => ({ type: 'snapshot', data })),
+  );
+
+  // A v3 tab whose server was rolled back to one that only sends full frames
+  let client = applyWsMessage(
+    createInitialClusterStreamState(),
+    createWsSnapshotFullMessage('new-server', 7, s2),
+    BASE_TS + 2500,
+  ).state;
+  client = resetWsConnectionState(client);
+  const res = applyWsMessage(client, { type: 'snapshot', data: s3 }, BASE_TS + 5000);
+  assert.equal(res.accepted, true);
+  assert.equal(res.promoteLive, true);
+  assert.equal(res.resyncMessage, null);
+  assert.deepStrictEqual(res.state.visibleSnapshot, s3);
 });
 
 // ---------------------------------------------------------------------------
@@ -1926,11 +2088,11 @@ test('WsSnapshotBroadcaster handles slow-consumer drops, async send errors, resy
   authorized.add(slowV2);
   authorized.add(legacyV1);
 
-  assert.equal(broadcaster.addClient(fastV2, 2), true);
-  assert.equal(broadcaster.addClient(slowV2, 2), true);
+  assert.equal(broadcaster.addClient(fastV2, 3), true);
+  assert.equal(broadcaster.addClient(slowV2, 3), true);
   assert.equal(broadcaster.addClient(legacyV1, 1), true);
   // Unauthorized client rejected cleanly on addClient
-  assert.equal(broadcaster.addClient(revokedV2, 2), false);
+  assert.equal(broadcaster.addClient(revokedV2, 3), false);
   assert.equal(broadcaster.getClientState(revokedV2), null);
 
   let fastClient = applyWsMessage(createInitialClusterStreamState(), fastV2.lastMessage(), BASE_TS).state;
@@ -2012,12 +2174,76 @@ test('WsSnapshotBroadcaster handles slow-consumer drops, async send errors, resy
   assert.deepStrictEqual(afterReset.visibleSnapshot, beforeReset.visibleSnapshot);
 });
 
+test('A full frame larger than the backlog limit does not cause a drop, and a stalled client stays bounded', () => {
+  const snap = (i: number): ClusterSnapshot =>
+    makeSnapshot(
+      BASE_TS + i * 2500,
+      [makeNode('spark-1', 'dgx-spark', BASE_TS + i * 2500, [makeHistoryPoint(BASE_TS + i * 2500)])],
+      [makeFleetPoint(BASE_TS + i * 2500)],
+    );
+  const limit = 1024;
+  const broadcaster = new WsSnapshotBroadcaster<MockWsSocket>({
+    getFallbackSnapshot: () => snap(0),
+    maxBufferedBytes: limit,
+  });
+  // Nothing drains until the test says so
+  const ws = new MockWsSocket();
+  ws.deferCallbacks = true;
+  const send = ws.send.bind(ws);
+  ws.send = (data, options, cb) => {
+    send(data, options, cb);
+    ws.bufferedAmount += data.length;
+  };
+
+  broadcaster.addClient(ws, 3);
+  const fullBytes = ws.bufferedAmount;
+  assert.ok(fullBytes > limit);
+  const first = broadcaster.broadcastSnapshot(snap(1));
+  assert.equal(first.deltaSent, 1, 'the full frame alone must not trip the limit');
+  assert.equal(broadcaster.handleResync(ws), false, 'no second full while one is in flight');
+  assert.equal(broadcaster.getClientState(ws)?.needsFullSnapshot, false);
+
+  let largestDelta = first.deltaBytes;
+  for (let i = 2; i < 200; i++) {
+    largestDelta = Math.max(largestDelta, broadcaster.broadcastSnapshot(snap(i)).deltaBytes);
+  }
+  assert.ok(ws.bufferedAmount <= fullBytes + limit + largestDelta);
+  const framesWhileStalled = ws.sent.length;
+  assert.equal(ws.sent.filter((raw) => raw.includes('"snapshot_full"')).length, 1);
+
+  // Once drained, one full frame recovers it and deltas resume
+  ws.bufferedAmount = 0;
+  for (const cb of ws.pendingCallbacks.splice(0)) cb();
+  assert.equal(broadcaster.broadcastSnapshot(snap(200)).fullRecoverySent, 1);
+  assert.equal(broadcaster.broadcastSnapshot(snap(201)).deltaSent, 1);
+  assert.equal(ws.sent.length, framesWhileStalled + 2);
+
+  let client = createInitialClusterStreamState();
+  for (const raw of ws.sent) {
+    const res = applyWsMessage(client, JSON.parse(raw), BASE_TS);
+    assert.equal(res.accepted, true);
+    client = res.state;
+  }
+  assert.deepStrictEqual(client.visibleSnapshot, snap(201));
+});
+
+test('Stall check gives the first snapshot on a socket longer than later ones', () => {
+  const opened = BASE_TS;
+  const waiting = createInitialClusterStreamState();
+  assert.equal(isWsSnapshotStalled(waiting, 0, opened + WS_FIRST_SNAPSHOT_TIMEOUT_MS * 2), false);
+  assert.equal(isWsSnapshotStalled(waiting, opened, opened + WS_FIRST_SNAPSHOT_TIMEOUT_MS), false);
+  assert.equal(isWsSnapshotStalled(waiting, opened, opened + WS_FIRST_SNAPSHOT_TIMEOUT_MS + 1), true);
+  const live = { ...waiting, lastWsSnapshotAt: opened };
+  assert.equal(isWsSnapshotStalled(live, opened, opened + 10_000), false);
+  assert.equal(isWsSnapshotStalled(live, opened, opened + 10_001), true);
+});
+
 // ---------------------------------------------------------------------------
 // 7. Live Loopback Integration: Simultaneous v1+v2, In-Band Resync,
 //    Read-Auth Tickets & Session Revocation
 // ---------------------------------------------------------------------------
 
-test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and preserves HTTP /api/snapshot', async (t) => {
+test('Live WS protocol=3 runs alongside legacy v1, supports in-band resync, and preserves HTTP /api/snapshot', async (t) => {
   if (!(await canLoopbackConnect())) {
     t.skip('Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live WS protocol tests');
     return;
@@ -2054,7 +2280,7 @@ test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and 
     // Open legacy v1 and opt-in v2 simultaneously
     const [v1Conn, v2Conn] = await Promise.all([
       openWs(`${wsBase}/ws`, { headers: { Origin: baseUrl } }),
-      openWs(`${wsBase}/ws?protocol=2`, { headers: { Origin: baseUrl } }),
+      openWs(`${wsBase}/ws?protocol=3`, { headers: { Origin: baseUrl } }),
     ]);
     v1Ws = v1Conn.ws;
     v2Ws = v2Conn.ws;
@@ -2063,7 +2289,7 @@ test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and 
     const v2Init = v2Conn.firstMessage as WsSnapshotFullMessage;
     assert.equal(v1Init.type, 'snapshot');
     assert.equal(v2Init.type, 'snapshot_full');
-    assert.equal(v2Init.protocol, 2);
+    assert.equal(v2Init.protocol, 3);
     assert.ok(typeof v2Init.streamId === 'string' && v2Init.streamId.length > 0);
     assert.ok(v2Init.seq >= 1);
 
@@ -2102,6 +2328,13 @@ test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and 
     assert.equal(resyncReply.type, 'snapshot_full');
     assert.equal(resyncReply.streamId, v2Init.streamId);
     assert.ok(resyncReply.seq >= v2Next.seq);
+
+    // Frames are compressed, and the inbound limit applies to the inflated size:
+    // 1 MiB of zeros is only ~1 KiB on the wire but must still close the socket
+    assert.equal(v2Ws.extensions, 'permessage-deflate');
+    const bombClosed = v2Conn.closed;
+    v2Ws.send('0'.repeat(1024 * 1024));
+    assert.equal((await bombClosed).code, 1009);
   } finally {
     v1Ws?.close();
     v2Ws?.close();
@@ -2109,7 +2342,7 @@ test('Live WS protocol=2 runs alongside legacy v1, supports in-band resync, and 
   }
 });
 
-test('Live WS protocol=2 enforces POLYDASH_AUTH_READ, single-use tickets, and immediate 4001 revocation on logout', async (t) => {
+test('Live WS protocol=3 enforces POLYDASH_AUTH_READ, single-use tickets, and immediate 4001 revocation on logout', async (t) => {
   if (!(await canLoopbackConnect())) {
     t.skip('Loopback TCP connect blocked by sandbox; re-run outside sandbox to execute live WS auth tests');
     return;
@@ -2139,8 +2372,8 @@ test('Live WS protocol=2 enforces POLYDASH_AUTH_READ, single-use tickets, and im
   try {
     await waitForServer(child, port);
 
-    // Unauthenticated /ws?protocol=2 must be rejected with 401
-    const unauthStatus = await openWsExpectRejected(`${wsBase}/ws?protocol=2`, {
+    // Unauthenticated /ws?protocol=3 must be rejected with 401
+    const unauthStatus = await openWsExpectRejected(`${wsBase}/ws?protocol=3`, {
       headers: { Origin: baseUrl },
     });
     assert.equal(unauthStatus, 401);
@@ -2168,19 +2401,19 @@ test('Live WS protocol=2 enforces POLYDASH_AUTH_READ, single-use tickets, and im
 
     // Open ticket-authenticated v2 WS + Bearer-authenticated v2 WS
     const cookieV2 = await openWs(
-      `${wsBase}/ws?protocol=2&ticket=${encodeURIComponent(ticket1)}`,
+      `${wsBase}/ws?protocol=3&ticket=${encodeURIComponent(ticket1)}`,
       { headers: { Origin: baseUrl } },
     );
     assert.equal((cookieV2.firstMessage as WsSnapshotFullMessage).type, 'snapshot_full');
 
     // Reusing single-use ticket must fail with 401
     const reuseStatus = await openWsExpectRejected(
-      `${wsBase}/ws?protocol=2&ticket=${encodeURIComponent(ticket1)}`,
+      `${wsBase}/ws?protocol=3&ticket=${encodeURIComponent(ticket1)}`,
       { headers: { Origin: baseUrl } },
     );
     assert.equal(reuseStatus, 401);
 
-    const bearerConn = await openWs(`${wsBase}/ws?protocol=2`, {
+    const bearerConn = await openWs(`${wsBase}/ws?protocol=3`, {
       headers: { Origin: baseUrl, Authorization: `Bearer ${readToken}` },
     });
     bearerV2 = bearerConn.ws;
@@ -2196,13 +2429,13 @@ test('Live WS protocol=2 enforces POLYDASH_AUTH_READ, single-use tickets, and im
     const closed = await Promise.race([
       cookieV2.closed,
       new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error('protocol=2 WS did not close with 4001 on logout')), 2_500),
+        setTimeout(() => rej(new Error('protocol=3 WS did not close with 4001 on logout')), 2_500),
       ),
     ]);
     assert.equal(closed.code, 4001);
 
     const revokedStatus = await openWsExpectRejected(
-      `${wsBase}/ws?protocol=2&ticket=${encodeURIComponent(ticketUnused)}`,
+      `${wsBase}/ws?protocol=3&ticket=${encodeURIComponent(ticketUnused)}`,
       { headers: { Origin: baseUrl } },
     );
     assert.equal(revokedStatus, 401);
@@ -2232,8 +2465,8 @@ test('120-tick steady-state synthetic demo benchmark achieves >=50% byte reducti
   const recoverySock = new MockWsSocket();
 
   assert.equal(broadcaster.addClient(legacySock, 1), true);
-  assert.equal(broadcaster.addClient(incSock, 2), true);
-  assert.equal(broadcaster.addClient(recoverySock, 2), true);
+  assert.equal(broadcaster.addClient(incSock, 3), true);
+  assert.equal(broadcaster.addClient(recoverySock, 3), true);
 
   const initialLegacyBytes = Buffer.byteLength(legacySock.sent[0], 'utf8');
   const initialV2Bytes = Buffer.byteLength(incSock.sent[0], 'utf8');
@@ -2298,7 +2531,7 @@ test('120-tick steady-state synthetic demo benchmark achieves >=50% byte reducti
     } else if (tick === 61) {
       assert.equal(stats.deltaSent, 1);
       assert.equal(stats.fullRecoverySent, 1);
-      recoveryFrameBytes = stats.fullV2Bytes;
+      recoveryFrameBytes = stats.fullBytes;
     } else {
       assert.equal(stats.deltaSent, 2);
       assert.equal(stats.fullRecoverySent, 0);

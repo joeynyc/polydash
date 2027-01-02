@@ -1,15 +1,14 @@
 import {
   WS_INCREMENTAL_PROTOCOL_VERSION,
   type AchievementsSummary,
+  type ArrayPatch,
   type ClusterSnapshot,
   type ClusterSnapshotDelta,
-  type DailyHistoryDelta,
   type DailyTokenBucket,
   type FleetHistoryPoint,
   type HistoryPoint,
-  type NodeSnapshot,
-  type SeriesHistoryDelta,
-  type TokenSummary,
+  type ObjectPatch,
+  type SnapshotPatch,
   type WsProtocolVersion,
   type WsResyncReason,
   type WsResyncRequestMessage,
@@ -23,19 +22,6 @@ export const WS_PROTOCOL_QUERY_PARAM = "protocol";
 
 const FORBIDDEN_NODE_IDS = new Set(["__proto__"]);
 const UTC_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function defineOwnProp<T>(
-  target: Record<string, T>,
-  key: string,
-  value: T,
-): void {
-  Object.defineProperty(target, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   if (val === null || typeof val !== "object" || Array.isArray(val)) {
@@ -104,8 +90,9 @@ export function isValidUtcDateKey(val: unknown): val is string {
 
 /**
  * Parses the requested WebSocket protocol version from a request URL or query string.
- * Clients opt into incremental history updates via `?protocol=2`.
- * Any absent or unrecognized value falls back cleanly to legacy protocol `1`.
+ * Clients opt into incremental updates via `?protocol=3`.
+ * Anything else gets protocol `1` full snapshots, which clients of the retired
+ * `?protocol=2` also accept.
  */
 export function parseWsProtocolVersion(
   urlOrQuery: string | undefined | null,
@@ -128,54 +115,14 @@ export function parseWsProtocolVersion(
       return 1;
     }
     const params = new URLSearchParams(query);
-    if (params.get(WS_PROTOCOL_QUERY_PARAM)?.trim() === String(WS_INCREMENTAL_PROTOCOL_VERSION)) {
+    const requested = params.get(WS_PROTOCOL_QUERY_PARAM)?.trim();
+    if (requested === String(WS_INCREMENTAL_PROTOCOL_VERSION)) {
       return WS_INCREMENTAL_PROTOCOL_VERSION;
     }
-    return 1;
+    return requested === "2" ? 2 : 1;
   } catch {
     return 1;
   }
-}
-
-/**
- * Exact deep equality for JSON-serializable values (preserving key presence and Object.is).
- */
-export function isDeepValueEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (
-    a === null ||
-    b === null ||
-    typeof a !== "object" ||
-    typeof b !== "object"
-  ) {
-    return false;
-  }
-
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!isDeepValueEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA);
-  const keysB = Object.keys(objB);
-  if (keysA.length !== keysB.length) return false;
-
-  for (let i = 0; i < keysA.length; i++) {
-    const key = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
-    if (!isDeepValueEqual(objA[key], objB[key])) return false;
-  }
-  return true;
-}
-
-function isValidTimestampedPoint(val: unknown): val is { ts: number } {
-  return isPlainObject(val) && isFiniteNumber(val.ts);
 }
 
 export function isValidHistoryPoint(val: unknown): val is HistoryPoint {
@@ -418,563 +365,293 @@ export function isValidClusterSnapshot(data: unknown): data is ClusterSnapshot {
   return true;
 }
 
-/**
- * Validates that an unknown payload is a structurally valid ClusterSnapshotDelta.
- */
-export function isValidClusterSnapshotDelta(
-  data: unknown,
-): data is ClusterSnapshotDelta {
-  if (!isPlainObject(data)) return false;
-  if (typeof data.version !== "string") return false;
-  if (!isFiniteNumber(data.generatedAt) || data.generatedAt <= 0) return false;
-  if (!isFiniteNumber(data.pollIntervalMs) || data.pollIntervalMs <= 0) {
-    return false;
-  }
-  if (!Array.isArray(data.nodes)) return false;
-  for (let i = 0; i < data.nodes.length; i++) {
-    const n = data.nodes[i];
-    if (
-      !isPlainObject(n) ||
-      typeof n.id !== "string" ||
-      n.id.length === 0 ||
-      FORBIDDEN_NODE_IDS.has(n.id)
-    ) {
-      return false;
-    }
-  }
-  if (!Array.isArray(data.alerts)) return false;
-  if (!Array.isArray(data.tokenTotals)) return false;
-  if (!Array.isArray(data.activity)) return false;
+const hasOwn = Object.prototype.hasOwnProperty;
 
-  if (!isPlainObject(data.summary)) return false;
-  if (
-    !isFiniteNumber(data.summary.nodesOnline) ||
-    !isFiniteNumber(data.summary.nodesTotal)
-  ) {
-    return false;
-  }
-
-  if (!isPlainObject(data.topology)) return false;
-  if (
-    !Array.isArray(data.topology.links) ||
-    !Array.isArray(data.topology.tpGroups)
-  ) {
-    return false;
-  }
-
-  if (data.powerMeters !== undefined && !Array.isArray(data.powerMeters)) {
-    return false;
-  }
-  if (data.tokenSummary !== undefined && !isPlainObject(data.tokenSummary)) {
-    return false;
-  }
-  if (data.fleetHistory !== undefined && !isPlainObject(data.fleetHistory)) {
-    return false;
-  }
-  if (data.nodeHistory !== undefined && !isPlainObject(data.nodeHistory)) {
-    return false;
-  }
-  if (data.dailyHistory !== undefined && !isPlainObject(data.dailyHistory)) {
-    return false;
-  }
-  if (
-    data.achievementsSummary !== undefined &&
-    data.achievementsSummary !== null &&
-    !isValidAchievementsSummary(data.achievementsSummary)
-  ) {
-    return false;
-  }
-
-  return true;
+/** Identity used to follow an array item that moved: nodes, rows, days and history points all have one. */
+function itemKey(item: unknown): string | number | undefined {
+  if (item === null || typeof item !== "object") return undefined;
+  const o = item as Record<string, unknown>;
+  const key = o.id ?? o.key ?? o.date ?? o.ts;
+  return typeof key === "string" || typeof key === "number" ? key : undefined;
 }
 
-/**
- * Computes a compact incremental delta between two rolling time-series arrays.
- * Returns `null` when both series are deep-equal.
- * Supports front evictions, in-place point corrections, tail appends, and full-series replace.
- */
-export function diffSeriesHistory<T extends { ts: number }>(
-  prev: readonly T[],
-  next: readonly T[],
-): SeriesHistoryDelta<T> | null {
-  const prevLen = prev.length;
-  const nextLen = next.length;
-
-  if (prevLen === 0 && nextLen === 0) return null;
-  if (nextLen === 0) return { mode: "replace", points: [] };
-  if (prevLen === 0) return { mode: "replace", points: next.slice() };
-
-  // Fast path: identical series
-  if (prevLen === nextLen) {
-    let allEqual = true;
-    for (let i = 0; i < prevLen; i++) {
-      if (prev[i].ts !== next[i].ts || !isDeepValueEqual(prev[i], next[i])) {
-        allEqual = false;
-        break;
-      }
-    }
-    if (allEqual) return null;
+/** Returns `undefined` when the values are equal. */
+function diffValue(a: unknown, b: unknown): SnapshotPatch | undefined {
+  if (a === b) return undefined;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return [b];
   }
+  if (Array.isArray(a)) {
+    return Array.isArray(b) ? diffArray(a, b) : [b];
+  }
+  if (Array.isArray(b)) return [b];
+  return diffObject(
+    a as Record<string, unknown>,
+    b as Record<string, unknown>,
+  );
+}
 
-  // A patch drops `dropFront` elements from `prev`, keeping `surviving = prevLen - dropFront <= nextLen`.
-  const minDrop = Math.max(0, prevLen - nextLen);
-
-  // Fast pass: find smallest dropFront where every surviving timestamp aligns exactly.
-  let bestDrop = -1;
-  for (let d = minDrop; d < prevLen; d++) {
-    if (prev[d].ts !== next[0].ts) continue;
-    const surviving = prevLen - d;
-    let allTsMatch = true;
-    for (let k = 1; k < surviving; k++) {
-      if (prev[d + k].ts !== next[k].ts) {
-        allTsMatch = false;
-        break;
-      }
-    }
-    if (allTsMatch) {
-      bestDrop = d;
-      break;
+function diffObject(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): SnapshotPatch | undefined {
+  const patch: ObjectPatch = {};
+  let changed = false;
+  for (const key of Object.keys(a)) {
+    // `__proto__` is never a legal patch key, so send the whole object instead.
+    if (key === "__proto__") return [b];
+    // `undefined` does not survive JSON, so it counts as absent on both sides.
+    if (a[key] !== undefined && (!hasOwn.call(b, key) || b[key] === undefined)) {
+      (patch.x ??= []).push(key);
+      changed = true;
     }
   }
+  for (const key of Object.keys(b)) {
+    if (key === "__proto__") return [b];
+    const value = b[key];
+    if (value === undefined) continue;
+    const prev = hasOwn.call(a, key) ? a[key] : undefined;
+    const change = prev === undefined ? [value] : diffValue(prev, value);
+    if (change === undefined) continue;
+    changed = true;
+    if (Array.isArray(change)) (patch.s ??= {})[key] = change[0];
+    else (patch.p ??= {})[key] = change;
+  }
+  return changed ? patch : undefined;
+}
 
-  // Fallback pass: handle in-place timestamp edits or non-aligned shifts by maximizing reuse.
-  if (bestDrop === -1) {
-    let bestEqualCount = -1;
-    let bestTsCount = -1;
-    for (let d = minDrop; d < prevLen; d++) {
-      const surviving = prevLen - d;
-      let equalCount = 0;
-      let tsCount = 0;
-      for (let k = 0; k < surviving; k++) {
-        if (prev[d + k].ts === next[k].ts) {
-          tsCount += 1;
-          if (isDeepValueEqual(prev[d + k], next[k])) {
-            equalCount += 1;
+function diffArray(
+  a: readonly unknown[],
+  b: readonly unknown[],
+): SnapshotPatch | undefined {
+  if (a.length === 0 && b.length === 0) return undefined;
+  if (a.length === 0 || b.length === 0) return [b];
+
+  const items: Record<string, SnapshotPatch> = {};
+  let itemsChanged = false;
+
+  if (itemKey(a[0]) === undefined || itemKey(b[0]) === undefined) {
+    if (a.length !== b.length) return [b];
+    for (let j = 0; j < b.length; j++) {
+      const change = diffValue(a[j], b[j]);
+      if (change === undefined) continue;
+      if (b[j] === null || typeof b[j] !== "object") return [b];
+      items[j] = change;
+      itemsChanged = true;
+    }
+    return itemsChanged ? { i: items } : undefined;
+  }
+
+  const runs: NonNullable<ArrayPatch["c"]> = [];
+  let indexByKey: Map<string | number, number> | null = null;
+  let copied = 0;
+  let next = 0;
+  for (let j = 0; j < b.length; j++) {
+    const key = itemKey(b[j]);
+    let from = -1;
+    if (key !== undefined) {
+      if (
+        indexByKey === null &&
+        next < a.length &&
+        itemKey(a[next]) === key
+      ) {
+        from = next;
+      } else {
+        if (indexByKey === null) {
+          indexByKey = new Map();
+          // Items before `next` are already used; each base item is used once.
+          for (let k = next; k < a.length; k++) {
+            const baseKey = itemKey(a[k]);
+            if (baseKey !== undefined) indexByKey.set(baseKey, k);
           }
         }
-      }
-      if (
-        equalCount > bestEqualCount ||
-        (equalCount === bestEqualCount && tsCount > bestTsCount)
-      ) {
-        bestEqualCount = equalCount;
-        bestTsCount = tsCount;
-        bestDrop = d;
-      }
-    }
-  }
-
-  if (bestDrop < minDrop || bestDrop >= prevLen) {
-    return { mode: "replace", points: next.slice() };
-  }
-
-  const surviving = prevLen - bestDrop;
-  const replace: Array<{ index: number; point: T }> = [];
-  for (let k = 0; k < surviving; k++) {
-    const p = prev[bestDrop + k];
-    const n = next[k];
-    if (p.ts !== n.ts || !isDeepValueEqual(p, n)) {
-      replace.push({ index: k, point: n });
-    }
-  }
-  const append = surviving < nextLen ? next.slice(surviving) : [];
-
-  if (bestDrop === 0 && replace.length === 0 && append.length === 0) {
-    return null;
-  }
-
-  // If patching sends as many points as a full replacement, emit a clean replace instead.
-  if (replace.length + append.length >= nextLen) {
-    return { mode: "replace", points: next.slice() };
-  }
-
-  const patch: Extract<SeriesHistoryDelta<T>, { mode: "patch" }> = {
-    mode: "patch",
-  };
-  if (bestDrop > 0) patch.dropFront = bestDrop;
-  if (replace.length > 0) patch.replace = replace;
-  if (append.length > 0) patch.append = append;
-  return patch;
-}
-
-export type ApplySeriesResult<T> =
-  | { ok: true; points: T[] }
-  | { ok: false; error: string };
-
-/**
- * Applies a SeriesHistoryDelta to a previous series without mutating `prev`.
- */
-export function applySeriesHistoryDelta<T extends { ts: number }>(
-  prev: readonly T[],
-  delta: SeriesHistoryDelta<T>,
-  validatePoint: (val: unknown) => val is T = isValidTimestampedPoint as (
-    val: unknown,
-  ) => val is T,
-): ApplySeriesResult<T> {
-  if (!isPlainObject(delta) || typeof delta.mode !== "string") {
-    return { ok: false, error: "Invalid series delta object" };
-  }
-
-  if (delta.mode === "replace") {
-    if (!Array.isArray(delta.points)) {
-      return { ok: false, error: "Series replace delta missing points array" };
-    }
-    const out: T[] = new Array(delta.points.length);
-    for (let i = 0; i < delta.points.length; i++) {
-      const pt = delta.points[i];
-      if (!validatePoint(pt)) {
-        return { ok: false, error: `Invalid point at replace[${i}]` };
-      }
-      out[i] = pt;
-    }
-    return { ok: true, points: out };
-  }
-
-  if (delta.mode === "patch") {
-    const dropFront = delta.dropFront ?? 0;
-    if (!isNonNegativeSafeInt(dropFront) || dropFront > prev.length) {
-      return {
-        ok: false,
-        error: `Invalid dropFront (${String(delta.dropFront)}) for series length ${prev.length}`,
-      };
-    }
-
-    const out = prev.slice(dropFront);
-
-    if (delta.replace !== undefined) {
-      if (!Array.isArray(delta.replace)) {
-        return { ok: false, error: "Series patch replace must be an array" };
-      }
-      let lastIndex = -1;
-      for (let i = 0; i < delta.replace.length; i++) {
-        const item: unknown = delta.replace[i];
-        if (!isPlainObject(item)) {
-          return { ok: false, error: `Invalid replace entry at [${i}]` };
-        }
-        const idx = item.index;
-        if (
-          !isNonNegativeSafeInt(idx) ||
-          idx <= lastIndex ||
-          idx >= out.length
-        ) {
-          return {
-            ok: false,
-            error: `Invalid or out-of-order replace index (${String(idx)}) for surviving length ${out.length}`,
-          };
-        }
-        if (!validatePoint(item.point)) {
-          return { ok: false, error: `Invalid replacement point at index ${idx}` };
-        }
-        out[idx] = item.point;
-        lastIndex = idx;
+        from = indexByKey.get(key) ?? -1;
+        indexByKey.delete(key);
       }
     }
 
-    if (delta.append !== undefined) {
-      if (!Array.isArray(delta.append)) {
-        return { ok: false, error: "Series patch append must be an array" };
-      }
-      for (let i = 0; i < delta.append.length; i++) {
-        const pt = delta.append[i];
-        if (!validatePoint(pt)) {
-          return { ok: false, error: `Invalid point at append[${i}]` };
-        }
-        out.push(pt);
-      }
+    const last = runs[runs.length - 1];
+    if (from === -1) {
+      if (last?.length === 1) last[0].push(b[j]);
+      else runs.push([[b[j]]]);
+      continue;
     }
-
-    return { ok: true, points: out };
-  }
-
-  return { ok: false, error: `Unknown series delta mode: ${String((delta as Record<string, unknown>).mode)}` };
-}
-
-function isCanonicalDailyBucketList(
-  buckets: readonly DailyTokenBucket[],
-): boolean {
-  for (let i = 0; i < buckets.length; i++) {
-    const date = buckets[i]?.date;
-    if (typeof date !== "string" || date.length === 0) return false;
-    if (i > 0 && !(buckets[i - 1].date < date)) return false;
-  }
-  return true;
-}
-
-/**
- * Computes a compact incremental delta between two `tokenSummary.dailyHistory` arrays.
- * Returns `null` when both are identically absent or deep-equal.
- * Handles late token corrections on past days, UTC day rollover, 90-day evictions, and unset/replace.
- */
-export function diffDailyHistory(
-  prev: readonly DailyTokenBucket[] | undefined,
-  next: readonly DailyTokenBucket[] | undefined,
-): DailyHistoryDelta | null {
-  if (prev === undefined && next === undefined) return null;
-  if (next === undefined) return { mode: "unset" };
-  if (prev === undefined) return { mode: "replace", buckets: next.slice() };
-
-  if (!isCanonicalDailyBucketList(prev) || !isCanonicalDailyBucketList(next)) {
-    return isDeepValueEqual(prev, next)
-      ? null
-      : { mode: "replace", buckets: next.slice() };
-  }
-
-  const upsert: DailyTokenBucket[] = [];
-  const removeDates: string[] = [];
-
-  let i = 0;
-  let j = 0;
-  while (i < prev.length && j < next.length) {
-    const p = prev[i];
-    const n = next[j];
-    if (p.date === n.date) {
-      if (!isDeepValueEqual(p, n)) {
-        upsert.push(n);
-      }
-      i += 1;
-      j += 1;
-    } else if (p.date < n.date) {
-      removeDates.push(p.date);
-      i += 1;
-    } else {
-      upsert.push(n);
-      j += 1;
+    if (last?.length === 2 && last[0] + last[1] === from) last[1] += 1;
+    else runs.push([from, 1]);
+    copied += 1;
+    next = from + 1;
+    const change = diffValue(a[from], b[j]);
+    if (change !== undefined) {
+      items[j] = change;
+      itemsChanged = true;
     }
   }
-  while (i < prev.length) {
-    removeDates.push(prev[i].date);
-    i += 1;
-  }
-  while (j < next.length) {
-    upsert.push(next[j]);
-    j += 1;
-  }
 
-  if (upsert.length === 0 && removeDates.length === 0) return null;
-
-  if (next.length > 0 && upsert.length >= next.length) {
-    return { mode: "replace", buckets: next.slice() };
-  }
-
-  const patch: Extract<DailyHistoryDelta, { mode: "patch" }> = {
-    mode: "patch",
-  };
-  if (upsert.length > 0) patch.upsert = upsert;
-  if (removeDates.length > 0) patch.removeDates = removeDates;
-  return patch;
-}
-
-export type ApplyDailyHistoryResult =
-  | { ok: true; present: boolean; buckets?: DailyTokenBucket[] }
-  | { ok: false; error: string };
-
-/**
- * Applies a DailyHistoryDelta to a previous `dailyHistory` without mutating `prev`.
- */
-export function applyDailyHistoryDelta(
-  prev: readonly DailyTokenBucket[] | undefined,
-  delta: DailyHistoryDelta | undefined,
-): ApplyDailyHistoryResult {
-  if (delta === undefined) {
-    if (prev === undefined) return { ok: true, present: false };
-    return { ok: true, present: true, buckets: prev as DailyTokenBucket[] };
-  }
-
-  if (!isPlainObject(delta) || typeof delta.mode !== "string") {
-    return { ok: false, error: "Invalid dailyHistory delta object" };
-  }
-
-  if (delta.mode === "unset") {
-    return { ok: true, present: false };
-  }
-
-  if (delta.mode === "replace") {
-    if (!Array.isArray(delta.buckets)) {
-      return { ok: false, error: "dailyHistory replace delta missing buckets array" };
-    }
-    const out: DailyTokenBucket[] = new Array(delta.buckets.length);
-    for (let i = 0; i < delta.buckets.length; i++) {
-      const b = delta.buckets[i];
-      if (!isValidDailyTokenBucket(b)) {
-        return { ok: false, error: `Invalid dailyHistory bucket at replace[${i}]` };
-      }
-      out[i] = b;
-    }
-    return { ok: true, present: true, buckets: out };
-  }
-
-  if (delta.mode === "patch") {
-    if (!Array.isArray(prev)) {
-      return {
-        ok: false,
-        error: "Cannot apply dailyHistory patch without existing dailyHistory baseline",
-      };
-    }
-
-    const byDate = new Map<string, DailyTokenBucket>();
-    for (let i = 0; i < prev.length; i++) {
-      byDate.set(prev[i].date, prev[i]);
-    }
-
-    const removedDates = new Set<string>();
-    if (delta.removeDates !== undefined) {
-      if (!Array.isArray(delta.removeDates)) {
-        return { ok: false, error: "dailyHistory patch removeDates must be an array" };
-      }
-      for (let i = 0; i < delta.removeDates.length; i++) {
-        const d = delta.removeDates[i];
-        if (!isValidUtcDateKey(d)) {
-          return { ok: false, error: `Invalid UTC date in removeDates[${i}]` };
-        }
-        if (removedDates.has(d) || !byDate.has(d)) {
-          return {
-            ok: false,
-            error: `dailyHistory removeDates references missing or duplicate date '${d}'`,
-          };
-        }
-        removedDates.add(d);
-        byDate.delete(d);
-      }
-    }
-
-    const upsertedDates = new Set<string>();
-    if (delta.upsert !== undefined) {
-      if (!Array.isArray(delta.upsert)) {
-        return { ok: false, error: "dailyHistory patch upsert must be an array" };
-      }
-      for (let i = 0; i < delta.upsert.length; i++) {
-        const b = delta.upsert[i];
-        if (!isValidDailyTokenBucket(b)) {
-          return { ok: false, error: `Invalid dailyHistory bucket at upsert[${i}]` };
-        }
-        if (removedDates.has(b.date) || upsertedDates.has(b.date)) {
-          return {
-            ok: false,
-            error: `dailyHistory patch has conflicting or duplicate date '${b.date}'`,
-          };
-        }
-        upsertedDates.add(b.date);
-        byDate.set(b.date, b);
-      }
-    }
-
-    const sorted = Array.from(byDate.values()).sort((a, b) =>
-      a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
-    );
-    return { ok: true, present: true, buckets: sorted };
-  }
-
+  if (copied === 0) return [b];
+  const first = runs[0];
+  const moved =
+    runs.length > 1 ||
+    first.length === 1 ||
+    first[0] !== 0 ||
+    first[1] !== a.length;
+  if (!moved && !itemsChanged) return undefined;
   return {
-    ok: false,
-    error: `Unknown dailyHistory delta mode: ${String((delta as Record<string, unknown>).mode)}`,
+    ...(moved ? { c: runs } : {}),
+    ...(itemsChanged ? { i: items } : {}),
   };
 }
 
 /**
- * Computes an incremental history-only ClusterSnapshotDelta from `prev` to `next`.
- * Non-history fields are carried directly; histories (summary.recentHistory,
- * nodes[*].recentHistory, tokenSummary.dailyHistory) are encoded incrementally.
+ * Computes the recursive patch that turns `prev` into `next`, as seen after a
+ * JSON round trip.
  */
 export function diffClusterSnapshot(
   prev: ClusterSnapshot,
   next: ClusterSnapshot,
 ): ClusterSnapshotDelta {
-  const { recentHistory: nextFleetHistory, ...summaryBody } = next.summary;
-  const fleetHistoryDelta = diffSeriesHistory(
-    prev.summary.recentHistory,
-    nextFleetHistory,
-  );
+  return (diffValue(prev, next) ?? {}) as ClusterSnapshotDelta;
+}
 
-  const prevNodesById = new Map<string, NodeSnapshot>();
-  for (let i = 0; i < prev.nodes.length; i++) {
-    prevNodesById.set(prev.nodes[i].id, prev.nodes[i]);
+/**
+ * True when `json` is what `source` becomes after a JSON round trip. Written without
+ * any of the diff or patch code, because it is the check on that code.
+ */
+export function isJsonRoundTripOf(json: unknown, source: unknown): boolean {
+  if (json === source) return true;
+  if (typeof source === "number") {
+    return json === null && !Number.isFinite(source);
   }
-
-  const nodeBodies = new Array<Omit<NodeSnapshot, "recentHistory">>(
-    next.nodes.length,
-  );
-  let nodeHistoryDelta:
-    | Record<string, SeriesHistoryDelta<HistoryPoint>>
-    | undefined;
-
-  for (let i = 0; i < next.nodes.length; i++) {
-    const nextNode = next.nodes[i];
-    const { recentHistory: nextNodeHistory, ...nodeBody } = nextNode;
-    nodeBodies[i] = nodeBody;
-
-    const prevNode = prevNodesById.get(nextNode.id);
-    if (!prevNode) {
-      if (!nodeHistoryDelta) nodeHistoryDelta = {};
-      defineOwnProp(nodeHistoryDelta, nextNode.id, {
-        mode: "replace",
-        points: nextNodeHistory.slice(),
-      });
-    } else {
-      const seriesDelta = diffSeriesHistory(
-        prevNode.recentHistory,
-        nextNodeHistory,
-      );
-      if (seriesDelta !== null) {
-        if (!nodeHistoryDelta) nodeHistoryDelta = {};
-        defineOwnProp(nodeHistoryDelta, nextNode.id, seriesDelta);
-      }
+  if (
+    json === null ||
+    source === null ||
+    typeof json !== "object" ||
+    typeof source !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(source)) {
+    if (!Array.isArray(json) || json.length !== source.length) return false;
+    for (let i = 0; i < source.length; i++) {
+      if (!isJsonRoundTripOf(json[i], source[i] ?? null)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(json) || !isPlainObject(source)) return false;
+  const wire = json as Record<string, unknown>;
+  let keys = 0;
+  for (const key of Object.keys(source)) {
+    if (source[key] === undefined) continue;
+    keys += 1;
+    if (!hasOwn.call(wire, key) || !isJsonRoundTripOf(wire[key], source[key])) {
+      return false;
     }
   }
+  return keys === Object.keys(wire).length;
+}
 
-  let tokenSummaryBody: Omit<TokenSummary, "dailyHistory"> | undefined;
-  let dailyHistoryDelta: DailyHistoryDelta | null = null;
-  if (next.tokenSummary !== undefined) {
-    const { dailyHistory: nextDaily, ...restTokenSummary } = next.tokenSummary;
-    tokenSummaryBody = restTokenSummary;
-    const prevDaily =
-      prev.tokenSummary !== undefined &&
-      Object.prototype.hasOwnProperty.call(prev.tokenSummary, "dailyHistory")
-        ? prev.tokenSummary.dailyHistory
-        : undefined;
-    const hasNextDaily =
-      Object.prototype.hasOwnProperty.call(next.tokenSummary, "dailyHistory") &&
-      nextDaily !== undefined;
-    dailyHistoryDelta = diffDailyHistory(
-      prevDaily,
-      hasNextDaily ? nextDaily : undefined,
-    );
+function assertOnlyKeys(
+  patch: Record<string, unknown>,
+  ...allowed: string[]
+): void {
+  for (const key of Object.keys(patch)) {
+    if (!allowed.includes(key)) throw new Error(`Unknown patch key '${key}'`);
   }
+}
 
-  const prevHasAchievements = prev.achievementsSummary !== undefined;
-  const nextHasAchievements = next.achievementsSummary !== undefined;
-  let achievementsSummaryDelta: AchievementsSummary | null | undefined;
-  if (!nextHasAchievements && prevHasAchievements) {
-    achievementsSummaryDelta = null;
-  } else if (
-    nextHasAchievements &&
-    (!prevHasAchievements ||
-      !isDeepValueEqual(prev.achievementsSummary, next.achievementsSummary))
-  ) {
-    achievementsSummaryDelta = next.achievementsSummary;
+/** Entries of an optional patch section. Rejects non-objects and `__proto__`. */
+function patchEntries(section: unknown): Array<[string, unknown]> {
+  if (section === undefined) return [];
+  if (!isPlainObject(section)) throw new Error("Patch section is not an object");
+  if (hasOwn.call(section, "__proto__")) throw new Error("Forbidden patch key");
+  return Object.entries(section);
+}
+
+function applyPatch(base: unknown, patch: unknown): unknown {
+  if (Array.isArray(patch)) {
+    if (patch.length !== 1) throw new Error("Invalid replacement");
+    return patch[0];
   }
+  if (!isPlainObject(patch)) throw new Error("Invalid patch");
+  if (Array.isArray(base)) return applyArrayPatch(base, patch);
+  if (isPlainObject(base)) return applyObjectPatch(base, patch);
+  throw new Error("Patch target is not an object or array");
+}
 
-  const delta: ClusterSnapshotDelta = {
-    version: next.version,
-    generatedAt: next.generatedAt,
-    pollIntervalMs: next.pollIntervalMs,
-    summary: summaryBody,
-    nodes: nodeBodies,
-    ...(next.powerMeters !== undefined ? { powerMeters: next.powerMeters } : {}),
-    topology: next.topology,
-    alerts: next.alerts,
-    tokenTotals: next.tokenTotals,
-    ...(tokenSummaryBody !== undefined ? { tokenSummary: tokenSummaryBody } : {}),
-    ...(next.pricingState !== undefined ? { pricingState: next.pricingState } : {}),
-    ...(achievementsSummaryDelta !== undefined
-      ? { achievementsSummary: achievementsSummaryDelta }
-      : {}),
-    activity: next.activity,
-    ...(fleetHistoryDelta !== null ? { fleetHistory: fleetHistoryDelta } : {}),
-    ...(nodeHistoryDelta !== undefined ? { nodeHistory: nodeHistoryDelta } : {}),
-    ...(dailyHistoryDelta !== null ? { dailyHistory: dailyHistoryDelta } : {}),
-  };
+function applyObjectPatch(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  assertOnlyKeys(patch, "x", "s", "p");
+  const out = { ...base };
+  if (patch.x !== undefined) {
+    if (!Array.isArray(patch.x)) throw new Error("Invalid removed keys");
+    for (const key of patch.x) {
+      if (typeof key !== "string" || !hasOwn.call(out, key)) {
+        throw new Error(`Cannot remove missing key '${String(key)}'`);
+      }
+      delete out[key];
+    }
+  }
+  for (const [key, value] of patchEntries(patch.s)) out[key] = value;
+  for (const [key, change] of patchEntries(patch.p)) {
+    if (!hasOwn.call(out, key)) {
+      throw new Error(`Cannot patch missing key '${key}'`);
+    }
+    out[key] = applyPatch(out[key], change);
+  }
+  return out;
+}
 
-  return delta;
+function applyArrayPatch(
+  base: readonly unknown[],
+  patch: Record<string, unknown>,
+): unknown[] {
+  assertOnlyKeys(patch, "c", "i");
+  let out: unknown[];
+  if (patch.c === undefined) {
+    out = base.slice();
+  } else {
+    if (!Array.isArray(patch.c)) throw new Error("Invalid array runs");
+    out = [];
+    let copied = 0;
+    for (const run of patch.c as unknown[]) {
+      if (!Array.isArray(run)) throw new Error("Invalid array run");
+      if (run.length === 1 && Array.isArray(run[0])) {
+        for (const item of run[0]) out.push(item);
+        continue;
+      }
+      const [start, count] = run as unknown[];
+      if (
+        run.length !== 2 ||
+        !isNonNegativeSafeInt(start) ||
+        !isPositiveSafeInt(count) ||
+        start + count > base.length
+      ) {
+        throw new Error("Array run out of bounds");
+      }
+      // Each base item is used at most once, so a patch cannot inflate the array.
+      copied += count;
+      if (copied > base.length) throw new Error("Array runs overlap");
+      for (let k = start; k < start + count; k++) out.push(base[k]);
+    }
+  }
+  for (const [key, change] of patchEntries(patch.i)) {
+    const index = Number(key);
+    if (
+      !isNonNegativeSafeInt(index) ||
+      String(index) !== key ||
+      index >= out.length
+    ) {
+      throw new Error(`Array index '${key}' out of bounds`);
+    }
+    out[index] = applyPatch(out[index], change);
+  }
+  return out;
 }
 
 export type ApplySnapshotDeltaResult =
@@ -983,167 +660,33 @@ export type ApplySnapshotDeltaResult =
 
 /**
  * Reconstructs a full ClusterSnapshot by applying a ClusterSnapshotDelta onto `prev`.
- * Never mutates `prev`. Fails closed on any structural, bounds, or node/day mismatch.
+ * Never mutates `prev`, and keeps the identity of every subtree that did not change.
+ * Fails closed on any unknown key, bad path, type mismatch or invalid result.
  */
 export function applyClusterSnapshotDelta(
   prev: ClusterSnapshot,
-  delta: ClusterSnapshotDelta,
+  delta: unknown,
 ): ApplySnapshotDeltaResult {
-  if (!isValidClusterSnapshotDelta(delta)) {
-    return { ok: false, error: "Invalid ClusterSnapshotDelta payload" };
-  }
-
-  // Reconstruct summary.recentHistory
-  let nextFleetHistory: FleetHistoryPoint[];
-  if (delta.fleetHistory !== undefined) {
-    const fleetRes = applySeriesHistoryDelta(
-      prev.summary.recentHistory,
-      delta.fleetHistory,
-      isValidFleetHistoryPoint,
-    );
-    if (!fleetRes.ok) {
-      return { ok: false, error: `fleetHistory: ${fleetRes.error}` };
-    }
-    nextFleetHistory = fleetRes.points;
-  } else {
-    nextFleetHistory = prev.summary.recentHistory;
-  }
-
-  // Index previous nodes and validate delta.nodeHistory keys against delta.nodes
-  const prevNodesById = new Map<string, NodeSnapshot>();
-  for (let i = 0; i < prev.nodes.length; i++) {
-    prevNodesById.set(prev.nodes[i].id, prev.nodes[i]);
-  }
-
-  const nextNodeIds = new Set<string>();
-  for (let i = 0; i < delta.nodes.length; i++) {
-    const id = delta.nodes[i].id;
-    if (FORBIDDEN_NODE_IDS.has(id)) {
-      return { ok: false, error: `Forbidden node id '${id}'` };
-    }
-    if (nextNodeIds.has(id)) {
-      return { ok: false, error: `Duplicate node id '${id}' in delta.nodes` };
-    }
-    nextNodeIds.add(id);
-  }
-
-  const nodeHistoryMap = new Map<string, SeriesHistoryDelta<HistoryPoint>>();
-  if (delta.nodeHistory !== undefined) {
-    const keys = Object.keys(delta.nodeHistory);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      if (FORBIDDEN_NODE_IDS.has(key) || !nextNodeIds.has(key)) {
-        return {
-          ok: false,
-          error: `nodeHistory contains unknown or forbidden node id '${key}'`,
-        };
-      }
-      nodeHistoryMap.set(key, delta.nodeHistory[key]);
-    }
-  }
-
-  // Reconstruct nodes with exact recentHistory
-  const nextNodes = new Array<NodeSnapshot>(delta.nodes.length);
-  for (let i = 0; i < delta.nodes.length; i++) {
-    const nodeBody = delta.nodes[i];
-    const prevNode = prevNodesById.get(nodeBody.id);
-    const nodeDelta = nodeHistoryMap.get(nodeBody.id);
-
-    let recentHistory: HistoryPoint[];
-    if (!prevNode) {
-      if (!nodeDelta || nodeDelta.mode !== "replace") {
-        return {
-          ok: false,
-          error: `New node '${nodeBody.id}' requires a replace nodeHistory delta`,
-        };
-      }
-      const res = applySeriesHistoryDelta([], nodeDelta, isValidHistoryPoint);
-      if (!res.ok) {
-        return { ok: false, error: `nodeHistory[${nodeBody.id}]: ${res.error}` };
-      }
-      recentHistory = res.points;
-    } else if (nodeDelta !== undefined) {
-      const res = applySeriesHistoryDelta(
-        prevNode.recentHistory,
-        nodeDelta,
-        isValidHistoryPoint,
-      );
-      if (!res.ok) {
-        return { ok: false, error: `nodeHistory[${nodeBody.id}]: ${res.error}` };
-      }
-      recentHistory = res.points;
-    } else {
-      recentHistory = prevNode.recentHistory;
-    }
-
-    nextNodes[i] = {
-      ...nodeBody,
-      recentHistory,
+  let snapshot: unknown;
+  try {
+    if (!isPlainObject(delta)) throw new Error("Invalid snapshot delta");
+    snapshot = applyPatch(prev, delta);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
     };
   }
-
-  // Reconstruct tokenSummary.dailyHistory
-  let nextTokenSummary: TokenSummary | undefined;
-  if (delta.tokenSummary === undefined) {
-    if (delta.dailyHistory !== undefined) {
-      return {
-        ok: false,
-        error: "dailyHistory delta provided without tokenSummary",
-      };
-    }
-  } else {
-    const prevDaily =
-      prev.tokenSummary !== undefined &&
-      Object.prototype.hasOwnProperty.call(prev.tokenSummary, "dailyHistory")
-        ? prev.tokenSummary.dailyHistory
-        : undefined;
-    const dailyRes = applyDailyHistoryDelta(prevDaily, delta.dailyHistory);
-    if (!dailyRes.ok) {
-      return { ok: false, error: `dailyHistory: ${dailyRes.error}` };
-    }
-    nextTokenSummary = dailyRes.present
-      ? { ...delta.tokenSummary, dailyHistory: dailyRes.buckets }
-      : { ...delta.tokenSummary };
-  }
-
-  let nextAchievementsSummary: AchievementsSummary | undefined;
-  if (delta.achievementsSummary === null) {
-    nextAchievementsSummary = undefined;
-  } else if (delta.achievementsSummary !== undefined) {
-    nextAchievementsSummary = { ...delta.achievementsSummary };
-  } else if (prev.achievementsSummary !== undefined) {
-    nextAchievementsSummary = prev.achievementsSummary;
-  }
-
-  const reconstructed: ClusterSnapshot = {
-    version: delta.version,
-    generatedAt: delta.generatedAt,
-    pollIntervalMs: delta.pollIntervalMs,
-    summary: {
-      ...delta.summary,
-      recentHistory: nextFleetHistory,
-    },
-    nodes: nextNodes,
-    ...(delta.powerMeters !== undefined ? { powerMeters: delta.powerMeters } : {}),
-    topology: delta.topology,
-    alerts: delta.alerts,
-    tokenTotals: delta.tokenTotals,
-    ...(nextTokenSummary !== undefined ? { tokenSummary: nextTokenSummary } : {}),
-    ...(delta.pricingState !== undefined ? { pricingState: delta.pricingState } : {}),
-    ...(nextAchievementsSummary !== undefined
-      ? { achievementsSummary: nextAchievementsSummary }
-      : {}),
-    activity: delta.activity,
-  };
-
-  if (!isValidClusterSnapshotStructure(reconstructed)) {
+  if (!isValidClusterSnapshot(snapshot)) {
     return {
       ok: false,
       error: "Reconstructed snapshot failed ClusterSnapshot validation",
     };
   }
-
-  return { ok: true, snapshot: reconstructed };
+  if (new Set(snapshot.nodes.map((n) => n.id)).size !== snapshot.nodes.length) {
+    return { ok: false, error: "Duplicate node id" };
+  }
+  return { ok: true, snapshot };
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,7 +763,7 @@ export function isWsSnapshotDeltaMessage(
     isPositiveSafeInt(msg.seq) &&
     isPositiveSafeInt(msg.baseSeq) &&
     msg.seq === msg.baseSeq + 1 &&
-    isValidClusterSnapshotDelta(msg.data)
+    isPlainObject(msg.data)
   );
 }
 
